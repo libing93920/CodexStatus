@@ -29,6 +29,7 @@ import { createEmptyIslandSnapshot, type IslandSnapshot } from '../../shared/isl
 import { IslandSettingsCard } from './island/IslandSettingsCard'
 import { parseTeamIdentity } from '../../shared/team-role'
 import { ActivityPanel } from './activity/ActivityPanel'
+import { NetworkEgressCard } from './components/NetworkEgressCard'
 import { activityCopy } from './activity/copy'
 import { COPY, HEART_EFFECT_KINDS, THEME_OPTIONS, type HeartEffectKind } from './copy'
 import {
@@ -1694,6 +1695,7 @@ function App(): React.JSX.Element {
                     valueColor={row.valueColor}
                   />
                 ))}
+                <NetworkEgressCard locale={settings.locale} />
               </div>
               {isWindowKeeperAvailable ? (
                 <WindowKeeperStatusCard

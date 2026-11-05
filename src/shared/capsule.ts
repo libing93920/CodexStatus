@@ -8,6 +8,7 @@ import {
 import type { IslandDiagBatch } from './island-diagnostics'
 import type { IslandLayout, IslandLayoutUpdate, IslandPointerUpdate } from './island-layout'
 import type { IslandViewportRequest } from './island-viewport'
+import type { NetworkEgressResult } from './network-egress'
 import {
   DEFAULT_WINDOW_KEEPER_START_TIME,
   normalizeWindowKeeperStartTime
@@ -371,6 +372,7 @@ export interface CodexStatusApi {
   openSessionCleaner: () => Promise<void>
   bootstrap: () => Promise<BootstrapPayload>
   refreshStatus: () => Promise<UsageSnapshot>
+  getNetworkEgress: (locale: LocaleCode, force?: boolean) => Promise<NetworkEgressResult>
   updateSettings: (patch: Partial<AppSettings>) => Promise<PreferencesPayload>
   getActivityBoard: (date: string) => Promise<ActivityBoard>
   refreshWorkCalendar: () => Promise<WorkCalendarStatus>

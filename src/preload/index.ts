@@ -20,6 +20,7 @@ import type {
   WindowPreferences
 } from '../shared/capsule'
 import type { IslandPresentation, IslandSnapshot } from '../shared/island'
+import type { NetworkEgressResult } from '../shared/network-egress'
 import type { IslandLayoutUpdate, IslandPointerUpdate } from '../shared/island-layout'
 import {
   ACTIVITY_CHANNELS,
@@ -30,6 +31,7 @@ import {
 const CHANNELS = {
   bootstrap: 'codex-status:bootstrap',
   refresh: 'codex-status:refresh',
+  networkEgress: 'codex-status:network-egress',
   updateSettings: 'codex-status:update-settings',
   closePanel: 'codex-status:close-panel',
   moveCapsuleWindow: 'codex-status:move-capsule-window',
@@ -80,6 +82,8 @@ const api: CodexStatusApi = {
   openSessionCleaner: () => ipcRenderer.invoke('session-cleaner:open') as Promise<void>,
   bootstrap: () => ipcRenderer.invoke(CHANNELS.bootstrap) as Promise<BootstrapPayload>,
   refreshStatus: () => ipcRenderer.invoke(CHANNELS.refresh) as Promise<UsageSnapshot>,
+  getNetworkEgress: (locale, force = false) =>
+    ipcRenderer.invoke(CHANNELS.networkEgress, locale, force) as Promise<NetworkEgressResult>,
   updateSettings: (patch: Partial<AppSettings>) =>
     ipcRenderer.invoke(CHANNELS.updateSettings, patch) as Promise<PreferencesPayload>,
   getActivityBoard: (date: string) =>

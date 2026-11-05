@@ -1,0 +1,61 @@
+.network-egress__refresh {
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.network-egress__refresh:focus-visible,
+.network-egress__country:focus-visible {
+  outline: 2px solid var(--panel-accent);
+  outline-offset: 3px;
+}
+
+.network-egress__refresh:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.network-egress__previous {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--panel-text-2);
+  font-size: 11px;
+}
+
+.network-egress__tooltip[popover] {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(340px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  line-height: 1.6;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.network-egress__metadata {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+}
+
+.network-egress__metadata dt {
+  color: var(--panel-text-2);
+}
+
+.network-egress__metadata dd {
+  margin: 0;
+}
+
+.network-egress .network-egress__failed {
+  color: var(--panel-danger);
+}

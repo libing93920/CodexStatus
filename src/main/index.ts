@@ -3,6 +3,7 @@ import {
   shell,
   BrowserWindow,
   ipcMain,
+  net,
   Menu,
   Tray,
   nativeImage,
@@ -135,6 +136,7 @@ import { TeamActivityService } from './services/team-activity.ts'
 import { configureUsageRetention } from './services/usage-retention.ts'
 import { registerSessionCleaner } from './tools/session-cleaner/index.ts'
 import { getPanelVisibility, subscribePanelVisibility } from './services/panel-visibility.ts'
+import { createNetworkEgressService } from './services/network-egress.ts'
 import { parseTeamIdentity } from '../shared/team-role.ts'
 import { isTeamAdmin } from './services/admin-device.ts'
 import {
@@ -149,6 +151,7 @@ const ISLAND_NUDGE_STEP = 5
 const CHANNELS = {
   bootstrap: 'codex-status:bootstrap',
   refresh: 'codex-status:refresh',
+  networkEgress: 'codex-status:network-egress',
   updateSettings: 'codex-status:update-settings',
   closePanel: 'codex-status:close-panel',
   moveCapsuleWindow: 'codex-status:move-capsule-window',
@@ -800,6 +803,16 @@ app.on('before-quit', (event) => {
 })
 
 function registerIpcHandlers(): void {
+  const networkEgress = createNetworkEgressService({
+    fetch: (url, options) => net.fetch(url, options)
+  })
+  ipcMain.handle(CHANNELS.networkEgress, (event, locale: unknown, force: unknown = false) => {
+    if (event.sender.id !== panelWindow?.webContents.id) throw new Error('仅详情面板可查询网络出口')
+    if ((locale !== 'zh-CN' && locale !== 'en-US') || typeof force !== 'boolean') {
+      throw new Error('网络出口查询参数无效')
+    }
+    return networkEgress.get(locale, force)
+  })
   const retentionDirectory = join(app.getPath('userData'), 'usage-history')
   configureUsageRetention(retentionDirectory)
   registerSessionCleaner({
