@@ -11,6 +11,24 @@ import { resolveMetricColor } from './minimal-quota'
 export { resolveMetricColor } from './minimal-quota'
 export { formatCompactTokens, formatCompactTokensDisplay } from './compact-tokens'
 
+const DATE_LABEL_CACHE_LIMIT = 16
+const absoluteDateLabels = new Map<string, string>()
+const resetTimeLabels = new Map<string, string>()
+
+function dateLabelKey(date: Date, now: Date, locale: LocaleCode): string {
+  // 缓存文本而非 Intl 实例，跨日或运行中切换时区后仍按当前本地时间显示。
+  return `${locale}:${date.getTime()}:${date.getTimezoneOffset()}:${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`
+}
+
+function rememberDateLabel(cache: Map<string, string>, key: string, label: string): string {
+  if (cache.size >= DATE_LABEL_CACHE_LIMIT) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey !== undefined) cache.delete(oldestKey)
+  }
+  cache.set(key, label)
+  return label
+}
+
 // 窗口天数多时只标首/末与每 5 天,避免拥挤
 export function shouldShowDateLabel(count: number, index: number): boolean {
   if (count <= 7) {
@@ -88,6 +106,13 @@ export function formatAbsoluteDate(value: string | undefined, locale: LocaleCode
   }
 
   const now = new Date()
+  const key = dateLabelKey(date, now, locale)
+  const cached = absoluteDateLabels.get(key)
+  if (cached !== undefined) return cached
+  return rememberDateLabel(absoluteDateLabels, key, formatAbsoluteDateValue(date, now, locale))
+}
+
+function formatAbsoluteDateValue(date: Date, now: Date, locale: LocaleCode): string {
   const sameYear = date.getFullYear() === now.getFullYear()
   const sameDay = isSameDay(date, now)
 
@@ -224,6 +249,13 @@ export function formatCapsuleResetTime(value: string | undefined, locale: Locale
   }
 
   const now = new Date()
+  const key = dateLabelKey(date, now, locale)
+  const cached = resetTimeLabels.get(key)
+  if (cached !== undefined) return cached
+  return rememberDateLabel(resetTimeLabels, key, formatResetTimeValue(date, now, locale))
+}
+
+function formatResetTimeValue(date: Date, now: Date, locale: LocaleCode): string {
   const time = new Intl.DateTimeFormat(locale, {
     hour: '2-digit',
     minute: '2-digit'

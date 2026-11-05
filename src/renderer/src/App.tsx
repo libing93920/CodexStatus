@@ -68,6 +68,7 @@ import {
   normalizeCustomRefreshInterval
 } from './formatters'
 import { clampProgressPercent, resolveMinimalMetricColor } from './minimal-quota'
+import { useDisplayClock } from './useDisplayClock'
 
 const DEFAULT_CUSTOM_REFRESH_INTERVAL_SECONDS = 40
 const CAPSULE_CLICK_DRAG_DISTANCE = 5
@@ -147,8 +148,6 @@ function App(): React.JSX.Element {
   const [focusUpdatePending, setFocusUpdatePending] = useState(false)
   const [focusTargetPending, setFocusTargetPending] = useState<PanelFocusTarget | null>(null)
   const aboutRowRef = useRef<HTMLDivElement | null>(null)
-  // 详情面板里长窗口(周重置)倒计时需要秒级刷新;只在面板可见且有长窗口时 tick
-  const [nowTick, setNowTick] = useState(() => Date.now())
   const capsulePointerRef = useRef<CapsulePointerState | null>(null)
   const minimalStageRef = useRef<CapsuleMinimalStage>('full')
   const minimalStageTimerRef = useRef<number | undefined>(undefined)
@@ -187,6 +186,13 @@ function App(): React.JSX.Element {
   const panelContentRef = useRef<HTMLDivElement | null>(null)
   const announcementVisibleRef = useRef(false)
   const [announcement, setAnnouncement] = useState<AnnouncementState | null>(null)
+  const hasResetWindow = snapshot.rateLimits.some((item) => item.resetsAt !== undefined)
+  const needsDisplayClock =
+    (windowRole === 'capsule' && hasResetWindow) ||
+    (windowRole === 'panel' &&
+      ((panelView === 'details' && hasResetWindow) ||
+        (panelView === 'team' && announcement !== null)))
+  const nowTick = useDisplayClock(needsDisplayClock, windowRole === 'panel')
 
   // 每次切换 tab 滚动回顶部
   useLayoutEffect(() => {
@@ -830,59 +836,6 @@ function App(): React.JSX.Element {
   ]
     .filter(Boolean)
     .join(' ')
-
-  const detailRows: Array<React.ComponentProps<typeof DetailRow>> = [
-    // 重置卡是订阅(OAuth)专有,API Key 模式不展示
-    ...(!isApiMode && snapshot.resetCredit?.expiresAt
-      ? [
-          {
-            icon: <TicketIcon />,
-            iconTone: 'var(--panel-icon-pink)',
-            label: copy.resetCredit,
-            value: formatCountdownShort(snapshot.resetCredit.expiresAt, settings.locale),
-            hint: formatAbsoluteDate(snapshot.resetCredit.expiresAt, settings.locale)
-          }
-        ]
-      : []),
-    // AI 雷达:静态外链入口,跳转 codex-reset-radar 查看模型雷达榜
-    {
-      icon: <SparkleIcon />,
-      iconTone: 'var(--panel-icon-violet)',
-      label: settings.locale === 'zh-CN' ? 'AI 雷达' : 'AI Radar',
-      labelHref: 'https://codex-reset-radar.pages.dev/'
-    },
-    // 额度特赦重置:静态外链入口,跳转 codexrunway.com 查看官方重置记录(订阅专有,API Key 模式隐藏)
-    ...(isApiMode
-      ? []
-      : [
-          {
-            icon: <ResetIcon />,
-            iconTone: 'var(--panel-icon-green)',
-            label: settings.locale === 'zh-CN' ? '额度重置监测' : 'Usage reset monitor',
-            labelHref: 'https://www.codexrunway.com/zh.html'
-          }
-        ])
-  ]
-
-  // 有窗口带重置倒计时时每秒 tick 刷新显示
-  const hasResetWindow = rateLimitWindows.some((w) => w.resetsAt !== undefined)
-  const hasAnnouncementTime =
-    windowRole === 'panel' && panelView === 'team' && announcement !== null
-  useEffect(() => {
-    const isPanelWithResetWindow =
-      windowRole === 'panel' && panelView === 'details' && hasResetWindow
-    const isCapsuleWithResetWindow = windowRole === 'capsule' && hasResetWindow
-    if (!isPanelWithResetWindow && !isCapsuleWithResetWindow && !hasAnnouncementTime) {
-      return
-    }
-
-    const timer = window.setInterval(() => {
-      setNowTick(Date.now())
-    }, 1000)
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [windowRole, panelView, hasResetWindow, hasAnnouncementTime])
 
   // panel 窗口显示时机:隐藏窗口需等新页面完成一帧绘制，避免 show 时先暴露旧帧。
   useLayoutEffect(() => {
@@ -1635,6 +1588,39 @@ function App(): React.JSX.Element {
       </div>
     )
   }
+
+  const detailRows: Array<React.ComponentProps<typeof DetailRow>> = [
+    // 重置卡是订阅(OAuth)专有,API Key 模式不展示
+    ...(!isApiMode && snapshot.resetCredit?.expiresAt
+      ? [
+          {
+            icon: <TicketIcon />,
+            iconTone: 'var(--panel-icon-pink)',
+            label: copy.resetCredit,
+            value: formatCountdownShort(snapshot.resetCredit.expiresAt, settings.locale),
+            hint: formatAbsoluteDate(snapshot.resetCredit.expiresAt, settings.locale)
+          }
+        ]
+      : []),
+    // AI 雷达:静态外链入口,跳转 codex-reset-radar 查看模型雷达榜
+    {
+      icon: <SparkleIcon />,
+      iconTone: 'var(--panel-icon-violet)',
+      label: settings.locale === 'zh-CN' ? 'AI 雷达' : 'AI Radar',
+      labelHref: 'https://codex-reset-radar.pages.dev/'
+    },
+    // 额度特赦重置:静态外链入口,跳转 codexrunway.com 查看官方重置记录(订阅专有,API Key 模式隐藏)
+    ...(isApiMode
+      ? []
+      : [
+          {
+            icon: <ResetIcon />,
+            iconTone: 'var(--panel-icon-green)',
+            label: settings.locale === 'zh-CN' ? '额度重置监测' : 'Usage reset monitor',
+            labelHref: 'https://www.codexrunway.com/zh.html'
+          }
+        ])
+  ]
 
   const panelTabMotionClass = tabMotionView === panelView ? ' is-tab-switching' : ''
   const teamBoardMotionClass = teamBoardMotionActive ? ' is-team-switching' : ''
