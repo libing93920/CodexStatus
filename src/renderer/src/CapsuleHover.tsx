@@ -51,10 +51,8 @@ export default function CapsuleHover(): React.JSX.Element {
       ? item.id === 'secondary'
       : item.windowMinutes === WEEKLY_WINDOW_MINUTES
   )
-  const values = [
-    { label: '5h', remaining: short?.remainingPercent },
-    { label: '7d', remaining: long?.remainingPercent }
-  ]
+  const values = [{ label: '7d', remaining: long?.remainingPercent }]
+  if (short) values.unshift({ label: '5h', remaining: short.remainingPercent })
 
   return (
     <div className="quota-hover-root" data-theme={settings.theme}>
