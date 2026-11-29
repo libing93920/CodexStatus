@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { jsx, jsxs } from 'react/jsx-runtime'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ts from 'typescript'
 import {
   clampProgressPercent,
   resolveMetricColor,
@@ -87,4 +92,78 @@ test('英文紧凑 token 格式保持 K/M/B 规则', () => {
   assert.equal(formatCompactTokens(12600, 'en-US'), '12.6K')
   assert.equal(formatCompactTokens(1200000, 'en-US'), '1.2M')
   assert.equal(formatCompactTokens(3000000000, 'en-US'), '3B')
+})
+
+test('胶囊悬浮提示保留 Codex 原周期，并按已知周期汇总 Antigravity', async () => {
+  const source = await readFile(
+    new URL('../src/renderer/src/CapsuleHover.tsx', import.meta.url),
+    'utf8'
+  )
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX
+    }
+  })
+
+  const daily = { id: 'daily', windowMinutes: 1440, remainingPercent: 10 }
+  const short = { id: 'primary', windowMinutes: 300, remainingPercent: 65 }
+  const weekly = { id: 'secondary', windowMinutes: 10080, remainingPercent: 80 }
+  const codexExpected = [
+    ['5h', '65%'],
+    ['7d', '80%']
+  ]
+  const unknownPeriod = { id: 'primary', remainingPercent: 5 }
+  const cases = [
+    { agentId: 'codex', rateLimits: [daily, short, weekly], expected: codexExpected },
+    {
+      rateLimits: [
+        daily,
+        { ...short, windowMinutes: undefined },
+        { ...weekly, windowMinutes: undefined }
+      ],
+      expected: codexExpected
+    },
+    {
+      agentId: 'antigravity',
+      rateLimits: [
+        unknownPeriod,
+        daily,
+        { ...short, remainingPercent: undefined },
+        short,
+        { ...short, remainingPercent: 0 },
+        weekly
+      ],
+      expected: [
+        ['5h', '0%'],
+        ['7d', '80%']
+      ]
+    },
+    { agentId: 'antigravity', rateLimits: [unknownPeriod], expected: [] }
+  ]
+  for (const { expected, ...snapshot } of cases) {
+    const exports = {}
+    const modules = {
+      react: {
+        useEffect: () => undefined,
+        useState: (initial) => [typeof initial === 'function' ? initial() : initial]
+      },
+      'react/jsx-runtime': { jsx, jsxs },
+      '../../shared/capsule': {
+        createEmptySnapshot: () => snapshot,
+        DEFAULT_SETTINGS: { theme: 'midnight' }
+      },
+      './minimal-quota': { resolveMinimalMetricColor },
+      './capsule-hover.css': {}
+    }
+    runInNewContext(outputText, { exports, require: (name) => modules[name] })
+    const values = Array.from(
+      renderToStaticMarkup(exports.default()).matchAll(
+        /class="team-row__tooltip-label">([^<]+)<\/span><strong[^>]*>([^<]+)<\/strong>/g
+      ),
+      ([, label, remaining]) => [label, remaining]
+    )
+    assert.deepEqual(values, expected)
+  }
 })

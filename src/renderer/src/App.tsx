@@ -71,6 +71,8 @@ import { clampProgressPercent, resolveMinimalMetricColor } from './minimal-quota
 import { useDisplayClock } from './useDisplayClock'
 
 const DEFAULT_CUSTOM_REFRESH_INTERVAL_SECONDS = 40
+const FIVE_HOUR_QUOTA_MINUTES = 5 * 60
+const WEEKLY_QUOTA_MINUTES = 7 * 24 * 60
 const CAPSULE_CLICK_DRAG_DISTANCE = 5
 const MANUAL_REFRESH_FEEDBACK_MS = 680
 const TEAM_BOARD_MOTION_CLEAR_MS = 1360
@@ -98,8 +100,61 @@ interface CapsulePointerState {
   hasDragged: boolean
 }
 
+interface AntigravityInstallState {
+  pending: boolean
+  error?: string
+}
+
+function resolveAntigravitySidecarNotice(
+  snapshot: UsageSnapshot,
+  locale: LocaleCode,
+  install: AntigravityInstallState
+): { value: string; hint?: string; showRetry?: boolean } | undefined {
+  const chinese = locale === 'zh-CN'
+  if (install.pending) return { value: chinese ? '安装中' : 'Installing', showRetry: true }
+
+  const sidecar = snapshot.antigravitySidecar
+  const installError = sidecar?.error ?? (snapshot.available ? undefined : install.error)
+  const nodeHint =
+    !snapshot.available && sidecar?.nodeOnPath === false
+      ? chinese
+        ? 'Antigravity 运行 Sidecar 需要 Node.js，请检查其 PATH。'
+        : 'Antigravity needs Node.js on its PATH to run the Sidecar.'
+      : undefined
+  if (installError || sidecar?.installed === false) {
+    return {
+      value: installError
+        ? chinese
+          ? '安装失败'
+          : 'Installation failed'
+        : chinese
+          ? '未安装'
+          : 'Not installed',
+      hint: [installError, nodeHint].filter(Boolean).join(' '),
+      showRetry: true
+    }
+  }
+
+  const issue = snapshot.officialIssue ?? snapshot.issues[0]
+  if (!issue && !nodeHint && (snapshot.available || !sidecar)) return undefined
+  return {
+    value:
+      snapshot.rateLimits.length > 0
+        ? chinese
+          ? '待同步'
+          : 'Stale'
+        : chinese
+          ? '等待同步'
+          : 'Waiting for sync',
+    hint: [issue, nodeHint].filter(Boolean).join(' ')
+  }
+}
+
 function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<UsageSnapshot>(() => createEmptySnapshot())
+  const [antigravityInstall, setAntigravityInstall] = useState<AntigravityInstallState>({
+    pending: false
+  })
   // API Key 模式胶囊:今日 token 用量(取 1d 窗口,算缓存命中率与今日用量)
   const [capsuleToday, setCapsuleToday] = useState<TokenUsageOverview | undefined>(undefined)
   const [settings, setSettings] = useState<AppSettings>({ ...DEFAULT_SETTINGS })
@@ -457,8 +512,9 @@ function App(): React.JSX.Element {
   const canEditCustomRefresh = settings.refreshMode === 'auto' && isCustomRefreshInterval
   const isApiMode = snapshot.authMode === 'api'
   const isCodex = settings.agentId === 'codex'
+  const isAntigravity = settings.agentId === 'antigravity'
   const hasFiveHourWindow = snapshot.rateLimits.some(
-    (windowState) => windowState.windowMinutes === 300
+    (windowState) => windowState.windowMinutes === FIVE_HOUR_QUOTA_MINUTES
   )
   const isWindowKeeperAvailable = isCodex && snapshot.authMode === 'chatgpt' && hasFiveHourWindow
   const sourceValue = isApiMode
@@ -466,22 +522,30 @@ function App(): React.JSX.Element {
     : snapshot.rateLimitSource === 'none'
       ? copy.noData
       : snapshot.sourceHost
-  const rateLimitWindows = [...snapshot.rateLimits]
-    .sort((a, b) => {
-      // 短窗口(5h)排在前,长窗口(7d)排在后,确保胶囊取到5h优先
-      const am = a.windowMinutes ?? 0
-      const bm = b.windowMinutes ?? 0
-      return am - bm
-    })
-    .map((w) => ({
-      ...w,
-      label:
-        w.label === '7d' && settings.locale === 'zh-CN'
+  const rateLimitWindows = (
+    isAntigravity
+      ? [...snapshot.rateLimits]
+      : [...snapshot.rateLimits].sort((a, b) => {
+          // Codex 等单组工具保持短窗口(5h)在前、长窗口(7d)在后
+          const am = a.windowMinutes ?? 0
+          const bm = b.windowMinutes ?? 0
+          return am - bm
+        })
+  ).map((w) => ({
+    ...w,
+    label:
+      settings.locale === 'zh-CN'
+        ? w.label === '7d'
           ? '1周'
-          : w.label === '5h' && settings.locale === 'zh-CN'
+          : w.label === '5h'
             ? '5小时'
-            : w.label
-    }))
+            : w.label.endsWith(' 7d')
+              ? `${w.label.slice(0, -3)} 1周`
+              : w.label.endsWith(' 5h')
+                ? `${w.label.slice(0, -3)} 5小时`
+                : w.label
+        : w.label
+  }))
   // 所有窗口都用 QuotaCard 展示(5h+7d);胶囊百分比+进度条优先取短窗口,无短窗口则取长窗口兜底
   const cardWindows = rateLimitWindows
   const cardWindowCount = cardWindows.length
@@ -494,10 +558,15 @@ function App(): React.JSX.Element {
           (w.remainingPercent ?? Infinity) < (best.remainingPercent ?? Infinity) ? w : best
         )
       : rateLimitWindows[0]
-  // 窗口标签:标识主指标所属额度窗口;>=1440 分钟按长窗口口径显示"1周"/"7d",否则"5h"
+  // Antigravity 只有明确的 5h 或 7d 窗口才使用胶囊周期标签。
+  const selectedWindowMinutes = displayedRateLimit?.windowMinutes
+  const hasCapsuleWindowBadge =
+    !isAntigravity ||
+    selectedWindowMinutes === FIVE_HOUR_QUOTA_MINUTES ||
+    selectedWindowMinutes === WEEKLY_QUOTA_MINUTES
   const capsuleWindowBadge =
-    !isApiMode && displayedRateLimit
-      ? (displayedRateLimit.windowMinutes ?? 0) >= 1440
+    !isApiMode && displayedRateLimit && hasCapsuleWindowBadge
+      ? (selectedWindowMinutes ?? 0) >= 1440
         ? settings.locale === 'zh-CN'
           ? '1周'
           : '7d'
@@ -1027,6 +1096,19 @@ function App(): React.JSX.Element {
 
   function handleInstallUpdate(): void {
     void window.codexStatus.installUpdate()
+  }
+
+  async function retryAntigravitySidecarInstall(): Promise<void> {
+    setAntigravityInstall({ pending: true })
+    try {
+      await window.codexStatus.installAntigravitySidecar()
+      setAntigravityInstall({ pending: false })
+    } catch (error) {
+      setAntigravityInstall({
+        pending: false,
+        error: error instanceof Error ? error.message : String(error)
+      })
+    }
   }
 
   async function handleRefresh(): Promise<void> {
@@ -1589,6 +1671,10 @@ function App(): React.JSX.Element {
     )
   }
 
+  const antigravityNotice = isAntigravity
+    ? resolveAntigravitySidecarNotice(snapshot, settings.locale, antigravityInstall)
+    : undefined
+  const showCodexResetMonitor = isCodex && snapshot.authMode === 'chatgpt'
   const detailRows: Array<React.ComponentProps<typeof DetailRow>> = [
     // 重置卡是订阅(OAuth)专有,API Key 模式不展示
     ...(!isApiMode && snapshot.resetCredit?.expiresAt
@@ -1609,17 +1695,17 @@ function App(): React.JSX.Element {
       label: settings.locale === 'zh-CN' ? 'AI 雷达' : 'AI Radar',
       labelHref: 'https://codex-reset-radar.pages.dev/'
     },
-    // 额度特赦重置:静态外链入口,跳转 codexrunway.com 查看官方重置记录(订阅专有,API Key 模式隐藏)
-    ...(isApiMode
-      ? []
-      : [
+    // Codex 订阅的额度重置记录。
+    ...(showCodexResetMonitor
+      ? [
           {
             icon: <ResetIcon />,
             iconTone: 'var(--panel-icon-green)',
             label: settings.locale === 'zh-CN' ? '额度重置监测' : 'Usage reset monitor',
             labelHref: 'https://www.codexrunway.com/zh.html'
           }
-        ])
+        ]
+      : [])
   ]
 
   const panelTabMotionClass = tabMotionView === panelView ? ' is-tab-switching' : ''
@@ -1661,13 +1747,36 @@ function App(): React.JSX.Element {
                 </div>
               ) : null}
 
-              <UsageCard
-                authMode={snapshot.authMode}
-                generatedAt={snapshot.generatedAt}
-                locale={settings.locale}
-              />
+              {!isAntigravity ? (
+                <UsageCard
+                  authMode={snapshot.authMode}
+                  generatedAt={snapshot.generatedAt}
+                  locale={settings.locale}
+                />
+              ) : null}
 
               <div className="panel__rows">
+                {antigravityNotice ? (
+                  <>
+                    <DetailRow
+                      hint={antigravityNotice.hint}
+                      icon={<SparkleIcon />}
+                      iconTone="var(--panel-icon-amber, var(--panel-icon-violet))"
+                      label="Antigravity Sidecar"
+                      value={antigravityNotice.value}
+                    />
+                    {antigravityNotice.showRetry ? (
+                      <button
+                        className="ghost-button"
+                        disabled={antigravityInstall.pending}
+                        onClick={() => void retryAntigravitySidecarInstall()}
+                        type="button"
+                      >
+                        {settings.locale === 'zh-CN' ? '重试安装' : 'Retry installation'}
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
                 {detailRows.map((row) => (
                   <DetailRow
                     key={row.label}
@@ -2011,7 +2120,8 @@ function App(): React.JSX.Element {
                       options={[
                         { label: 'Codex', value: 'codex' },
                         { label: 'Claude Code', value: 'claude' },
-                        { label: 'OpenCode', value: 'opencode' }
+                        { label: 'OpenCode', value: 'opencode' },
+                        { label: 'Antigravity', value: 'antigravity' }
                       ]}
                       value={settings.agentId}
                     />

@@ -171,16 +171,18 @@ export function TeamRow({
   )
 }
 
-// 团队榜三工具分段颜色:进度条不标文字,颜色区分工具,悬停浮层提示明细
+// 团队榜工具分段颜色:进度条不标文字,颜色区分工具,悬停浮层提示明细
 const AGENT_SEGMENT_COLORS: Record<AgentId, string> = {
   codex: 'var(--metric-accent, rgba(151, 163, 176, 0.74))',
   claude: '#ecc05a',
-  opencode: '#b585ff'
+  opencode: '#b585ff',
+  antigravity: '#4fc3f7'
 }
 const AGENT_SEGMENT_LABELS: Record<AgentId, string> = {
   codex: 'Codex',
   claude: 'Claude',
-  opencode: 'OpenCode'
+  opencode: 'OpenCode',
+  antigravity: 'Antigravity'
 }
 
 // Token/花费排行榜共用一行:按窗口最大值归一化横条;self 行高亮

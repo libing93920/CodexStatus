@@ -1,0 +1,7 @@
+{
+  "display_name": "CodexStatus Quota Bridge",
+  "description": "Polls local Antigravity quota and updates ~/.gemini/antigravity/quota.json for CodexStatus.",
+  "command": "node",
+  "args": ["bridge.mjs"],
+  "restart_policy": "on-failure"
+}

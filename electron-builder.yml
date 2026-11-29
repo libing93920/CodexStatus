@@ -22,6 +22,8 @@ extraResources:
     to: session-core
   - from: resources/hooks
     to: hooks
+  - from: resources/antigravity-sidecar
+    to: antigravity-sidecar
   - from: resources/holidays/LICENSE
     to: holidays/LICENSE
   - from: resources/licenses/cc-switch-LICENSE

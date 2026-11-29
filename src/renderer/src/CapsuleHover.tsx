@@ -3,6 +3,7 @@ import {
   createEmptySnapshot,
   DEFAULT_SETTINGS,
   type AppSettings,
+  type RateLimitWindowSnapshot,
   type UsageSnapshot
 } from '../../shared/capsule'
 import { resolveMinimalMetricColor } from './minimal-quota'
@@ -11,7 +12,38 @@ import './capsule-hover.css'
 const FIVE_HOUR_WINDOW_MINUTES = 300
 const WEEKLY_WINDOW_MINUTES = 10080
 
-export default function CapsuleHover(): React.JSX.Element {
+function findHoverWindow(
+  snapshot: UsageSnapshot,
+  windowMinutes: number,
+  codexWindowId: 'primary' | 'secondary'
+): RateLimitWindowSnapshot | undefined {
+  if (snapshot.agentId !== 'antigravity') {
+    // Codex 官方额度可能不带窗口时长，使用原有窗口标识。
+    return snapshot.rateLimits.find((window) =>
+      window.windowMinutes === undefined
+        ? window.id === codexWindowId
+        : window.windowMinutes === windowMinutes
+    )
+  }
+
+  // 同周期可能有多个模型组，取有效剩余额度最低的一组。
+  let lowest: RateLimitWindowSnapshot | undefined
+  for (const window of snapshot.rateLimits) {
+    if (window.windowMinutes !== windowMinutes) continue
+    const remaining = window.remainingPercent ?? Infinity
+    const lowestRemaining = lowest?.remainingPercent ?? Infinity
+    if (
+      !lowest ||
+      (Number.isFinite(remaining) &&
+        (!Number.isFinite(lowestRemaining) || remaining < lowestRemaining))
+    ) {
+      lowest = window
+    }
+  }
+  return lowest
+}
+
+export default function CapsuleHover(): React.JSX.Element | null {
   const [settings, setSettings] = useState<AppSettings>({ ...DEFAULT_SETTINGS })
   const [snapshot, setSnapshot] = useState<UsageSnapshot>(createEmptySnapshot)
   const [ready, setReady] = useState(false)
@@ -40,19 +72,14 @@ export default function CapsuleHover(): React.JSX.Element {
     void window.codexStatus.notifyCapsuleHoverReady()
   }, [ready])
 
-  // 官方额度可能不带窗口时长；此时使用已有的 primary / secondary 标识。
-  const short = snapshot.rateLimits.find((item) =>
-    item.windowMinutes === undefined
-      ? item.id === 'primary'
-      : item.windowMinutes === FIVE_HOUR_WINDOW_MINUTES
-  )
-  const long = snapshot.rateLimits.find((item) =>
-    item.windowMinutes === undefined
-      ? item.id === 'secondary'
-      : item.windowMinutes === WEEKLY_WINDOW_MINUTES
-  )
-  const values = [{ label: '7d', remaining: long?.remainingPercent }]
-  if (short) values.unshift({ label: '5h', remaining: short.remainingPercent })
+  const short = findHoverWindow(snapshot, FIVE_HOUR_WINDOW_MINUTES, 'primary')
+  const long = findHoverWindow(snapshot, WEEKLY_WINDOW_MINUTES, 'secondary')
+  const values: Array<{ label: string; remaining: number | undefined }> = []
+  if (short) values.push({ label: '5h', remaining: short.remainingPercent })
+  if (long || snapshot.agentId !== 'antigravity') {
+    values.push({ label: '7d', remaining: long?.remainingPercent })
+  }
+  if (values.length === 0) return null
 
   return (
     <div className="quota-hover-root" data-theme={settings.theme}>
@@ -69,7 +96,9 @@ export default function CapsuleHover(): React.JSX.Element {
                   } as CSSProperties
                 }
               >
-                {remaining === undefined ? '--' : `${Math.round(remaining)}%`}
+                {remaining === undefined || !Number.isFinite(remaining)
+                  ? '--'
+                  : `${Math.round(remaining)}%`}
               </strong>
             </span>
           ))}

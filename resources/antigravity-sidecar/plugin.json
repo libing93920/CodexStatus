@@ -1,0 +1,5 @@
+{
+  "name": "codex-status-quota-bridge",
+  "displayName": "CodexStatus Quota Bridge",
+  "description": "Background sidecar that polls local Antigravity quota via host-injected language server credentials and writes a local JSON snapshot for CodexStatus."
+}

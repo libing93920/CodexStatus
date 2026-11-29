@@ -35,6 +35,7 @@ import {
   createApiModeSnapshot,
   normalizeSettings,
   type AnnouncementState,
+  type AntigravitySidecarStatus,
   type BroadcastMessage,
   type CapsuleDragMovePayload,
   type CapsuleMinimalPayload,
@@ -61,6 +62,16 @@ import {
   parseAnnouncementText
 } from '../shared/announcement'
 import { collectUsageSnapshot, invalidateQuotaCaches, resolveCodexAuthPath } from './services/quota'
+import {
+  collectAntigravityUsageSnapshot,
+  expireAntigravityQuotaSnapshot,
+  getNextAntigravityQuotaExpiry,
+  resolveAntigravityQuotaFilePath
+} from './services/antigravity-quota'
+import {
+  ensureAntigravitySidecarInstalled,
+  getAntigravitySidecarStatus
+} from './services/antigravity-sidecar'
 import {
   getCachedAgentTokenTotals,
   getCachedCostTotals,
@@ -193,13 +204,22 @@ const CHANNELS = {
   islandDiagnostic: 'codex-status:island-diagnostic',
   islandOpenTask: 'codex-status:island-open-task',
   islandDismissTask: 'codex-status:island-dismiss-task',
-  openDiagLogFolder: 'codex-status:open-diag-log-folder'
+  openDiagLogFolder: 'codex-status:open-diag-log-folder',
+  antigravitySidecarStatus: 'codex-status:antigravity-sidecar-status',
+  installAntigravitySidecar: 'codex-status:install-antigravity-sidecar'
 } as const
 
 const SINGLE_CAPSULE_WINDOW_WIDTH = 160
 const SINGLE_ORB_WINDOW_HEIGHT = 96
 const CAPSULE_HOVER_SIZE = { width: 120, height: 26 } as const
 const CAPSULE_HOVER_GAP = 8
+const ANTIGRAVITY_PACKAGED_RESOURCES_PATH = app.isPackaged ? process.resourcesPath : undefined
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+interface QuotaRefreshOptions {
+  forceCredentialCheck?: boolean
+  queueIfBusy?: boolean
+}
 
 let mainWindow: BrowserWindow | null = null
 let capsuleHoverWindow: BrowserWindow | null = null
@@ -220,8 +240,12 @@ let refreshTimer: NodeJS.Timeout | undefined
 let persistTimer: NodeJS.Timeout | undefined
 let settingsUpdateQueue: Promise<void> = Promise.resolve()
 let refreshPromise: Promise<void> | undefined
-let credentialRefreshPending = false
+let pendingRefreshOptions: QuotaRefreshOptions | undefined
 let watchedCodexAuthPath: string | undefined
+let watchedAntigravityQuotaPath: string | undefined
+let antigravityQuotaExpiryTimer: NodeJS.Timeout | undefined
+let antigravitySidecarStatus: AntigravitySidecarStatus | undefined
+let antigravitySidecarInstallPromise: Promise<AntigravitySidecarStatus> | undefined
 let isQuitting = false
 let userHidCapsule = false
 let currentPanelView: PanelView = 'details'
@@ -639,7 +663,7 @@ if (hasSingleInstanceLock) {
       persistedState.peerId = randomUUID()
       queuePersistState()
     }
-    currentSnapshot = createEmptySnapshot()
+    currentSnapshot = { ...createEmptySnapshot(), agentId: persistedState.settings.agentId }
     windowKeeper = new WindowKeeper({
       enabled: persistedState.settings.autoKeep5hWindow,
       startTime: persistedState.settings.autoKeep5hWindowStartTime,
@@ -709,6 +733,7 @@ if (hasSingleInstanceLock) {
     queueSyncIslandService()
     createTray()
     watchCodexAuthFile()
+    syncAntigravityQuotaWatcher()
     syncLanService()
     teamAdminAccessTimer = setInterval(refreshTeamAdminAccess, TEAM_ADMIN_DEVICE_CHECK_MS)
     teamAdminAccessTimer.unref()
@@ -731,6 +756,7 @@ if (hasSingleInstanceLock) {
     // 系统从睡眠/锁屏恢复时，重新显示胶囊窗口（除非用户主动隐藏）
     powerMonitor.on('resume', () => {
       handleActivitySystemEvent('resume')
+      expireCurrentAntigravityQuota()
       if (!userHidCapsule) showWindow()
     })
     powerMonitor.on('unlock-screen', () => {
@@ -795,6 +821,8 @@ app.on('before-quit', (event) => {
   islandWindowDiagnostics?.stop()
   clearRefreshTimer()
   clearCodexAuthWatcher()
+  clearAntigravityQuotaWatcher()
+  clearAntigravityQuotaExpiryTimer()
   windowKeeper?.stop()
   void codexActivity?.stop()
   fullscreenMonitor?.stop()
@@ -897,6 +925,7 @@ function registerIpcHandlers(): void {
         ...persistedState.settings,
         ...patch
       })
+      const agentIdChanged = nextSettings.agentId !== previousAgentId
 
       persistedState = {
         ...persistedState,
@@ -913,6 +942,15 @@ function registerIpcHandlers(): void {
         }
       } else {
         queuePersistState()
+      }
+      if (agentIdChanged) {
+        const agentId = nextSettings.agentId
+        const nextSnapshot =
+          agentId === 'codex' || agentId === 'antigravity'
+            ? { ...createEmptySnapshot(), agentId }
+            : createApiModeSnapshot(agentId)
+        setCurrentSnapshot({ ...nextSnapshot, teamPeers: buildTeamPeers(nextSnapshot) })
+        broadcastSnapshot()
       }
       windowKeeper?.setEnabled(
         nextSettings.autoKeep5hWindow,
@@ -943,13 +981,10 @@ function registerIpcHandlers(): void {
         syncTeamActivity()
       }
 
-      const agentIdChanged = patch.agentId !== undefined && patch.agentId !== previousAgentId
-
       if (agentIdChanged) {
-        // 切换工具:清用量缓存,强制全量刷新
-        windowKeeper?.updateSnapshot(createApiModeSnapshot())
+        // 切换工具:清用量缓存,同步 Antigravity 文件监听并强制全量刷新
         invalidateUsageCache()
-        invalidateQuotaCaches()
+        syncAntigravityQuotaWatcher()
         void refreshStatus({ forceCredentialCheck: true })
       } else if (
         patch.island === undefined &&
@@ -1378,6 +1413,23 @@ function registerIpcHandlers(): void {
     return codexActivity?.dismissTask(threadId) ?? false
   })
 
+  ipcMain.handle(CHANNELS.antigravitySidecarStatus, async () => {
+    return antigravitySidecarInstallPromise ?? antigravitySidecarStatus ?? getAntigravitySidecarStatus()
+  })
+
+  ipcMain.handle(CHANNELS.installAntigravitySidecar, async (event) => {
+    if (
+      event.sender.id !== panelWindow?.webContents.id ||
+      event.senderFrame !== event.sender.mainFrame ||
+      persistedState.settings.agentId !== 'antigravity'
+    ) {
+      throw new Error('请在 Antigravity 详情面板安装 Sidecar')
+    }
+    const status = await updateAntigravitySidecarInstallation()
+    if (persistedState.settings.agentId === 'antigravity') void refreshStatus({ queueIfBusy: true })
+    return status
+  })
+
   // 打开诊断日志目录:目录可能尚未创建(日志懒写入),先兜底建目录再定位,避免打开空路径
   ipcMain.handle(CHANNELS.openDiagLogFolder, async () => {
     const directory = resolveDiagLogDirectory()
@@ -1593,6 +1645,8 @@ function prepareToQuit(): void {
   islandPresentationVisible = false
   clearRefreshTimer()
   clearCodexAuthWatcher()
+  clearAntigravityQuotaWatcher()
+  clearAntigravityQuotaExpiryTimer()
   windowKeeper?.stop()
   fullscreenMonitor?.stop()
   void codexActivity?.stop()
@@ -1626,6 +1680,90 @@ function clearCodexAuthWatcher(): void {
   watchedCodexAuthPath = undefined
 }
 
+function syncAntigravityQuotaWatcher(): void {
+  const nextPath =
+    persistedState.settings.agentId === 'antigravity' ? resolveAntigravityQuotaFilePath() : undefined
+  if (watchedAntigravityQuotaPath === nextPath) {
+    return
+  }
+  clearAntigravityQuotaWatcher()
+  if (!nextPath) {
+    return
+  }
+  watchedAntigravityQuotaPath = nextPath
+  void updateAntigravitySidecarInstallation().catch((error: unknown) =>
+    logDiag(`antigravity-sidecar install error=${formatDiagError(error)}`)
+  )
+  watchFile(nextPath, { interval: 2000 }, (current, previous) => {
+    if (current.mtimeMs === previous.mtimeMs && current.size === previous.size) {
+      return
+    }
+    if (persistedState.settings.agentId === 'antigravity') {
+      void refreshStatus({ queueIfBusy: true })
+    }
+  })
+}
+
+function updateAntigravitySidecarInstallation(): Promise<AntigravitySidecarStatus> {
+  if (antigravitySidecarInstallPromise) return antigravitySidecarInstallPromise
+  antigravitySidecarInstallPromise = ensureAntigravitySidecarInstalled({
+    resourcesPath: ANTIGRAVITY_PACKAGED_RESOURCES_PATH
+  })
+    .then((status) => {
+      antigravitySidecarStatus = status
+      if (
+        !isQuitting &&
+        persistedState.settings.agentId === 'antigravity' &&
+        currentSnapshot.agentId === 'antigravity'
+      ) {
+        setCurrentSnapshot(currentSnapshot)
+        broadcastSnapshot()
+      }
+      return status
+    })
+    .finally(() => {
+      antigravitySidecarInstallPromise = undefined
+    })
+  return antigravitySidecarInstallPromise
+}
+
+function clearAntigravityQuotaExpiryTimer(): void {
+  if (antigravityQuotaExpiryTimer !== undefined) clearTimeout(antigravityQuotaExpiryTimer)
+  antigravityQuotaExpiryTimer = undefined
+}
+
+function syncAntigravityQuotaExpiryTimer(): void {
+  clearAntigravityQuotaExpiryTimer()
+  const expiry = getNextAntigravityQuotaExpiry(currentSnapshot)
+  if (isQuitting || expiry === undefined) return
+
+  const delay = Math.max(1, Math.min(MAX_TIMER_DELAY_MS, expiry - Date.now()))
+  antigravityQuotaExpiryTimer = setTimeout(expireCurrentAntigravityQuota, delay)
+  antigravityQuotaExpiryTimer.unref()
+}
+
+function expireCurrentAntigravityQuota(): void {
+  if (isQuitting || persistedState.settings.agentId !== 'antigravity') return
+  const snapshot = expireAntigravityQuotaSnapshot(currentSnapshot, Date.now())
+  if (snapshot === currentSnapshot) {
+    syncAntigravityQuotaExpiryTimer()
+    return
+  }
+  setCurrentSnapshot(snapshot)
+  syncCapsuleWindowBounds()
+  broadcastSnapshot()
+  refreshTrayMenu()
+}
+
+function clearAntigravityQuotaWatcher(): void {
+  if (!watchedAntigravityQuotaPath) {
+    return
+  }
+
+  unwatchFile(watchedAntigravityQuotaPath)
+  watchedAntigravityQuotaPath = undefined
+}
+
 function syncRefreshTimer(): void {
   clearRefreshTimer()
   if (persistedState.settings.refreshMode !== 'auto' || !canRefreshStatus()) {
@@ -1644,25 +1782,26 @@ function clearRefreshTimer(): void {
   }
 }
 
-// 团队看板:self + LAN 发现的 peer 合并;self 取当前 snapshot 的两个窗口分别展示
-function buildTeamPeers(selfRemaining: number | undefined): TeamPeer[] {
+// 团队看板:self + LAN 发现的 peer 合并;团队额度榜仅消费 Codex 订阅额度,避免混入其他工具
+function buildTeamPeers(snapshot: UsageSnapshot): TeamPeer[] {
   const selfName =
     persistedState.settings.teamNickname && persistedState.settings.teamNickname.trim().length > 0
       ? persistedState.settings.teamNickname
       : '我'
-  const short = getShortWindow()
-  const long = getLongWindow()
+  const showQuota = isCodexQuotaSnapshot(snapshot)
+  const short = showQuota ? getShortWindow(snapshot) : undefined
+  const long = showQuota ? getLongWindow(snapshot) : undefined
   const selfPeer: TeamPeer = {
     id: persistedState.peerId ?? 'self',
     nickname: selfName,
     isSelf: true,
-    authMode: currentSnapshot.authMode,
-    remainingPercent: selfRemaining,
+    authMode: showQuota ? snapshot.authMode : 'api',
+    remainingPercent: showQuota ? getSelfRemaining(snapshot) : undefined,
     shortWindow: short
       ? { label: short.label, remainingPercent: short.remainingPercent }
       : undefined,
     longWindow: long ? { label: long.label, remainingPercent: long.remainingPercent } : undefined,
-    resetCreditCount: currentSnapshot.resetCredit?.availableCount,
+    resetCreditCount: showQuota ? snapshot.resetCredit?.availableCount : undefined,
     tokenUsage: getCachedTokenTotals(),
     costUsage: getCachedCostTotals(),
     tokenUsageByAgent: getCachedAgentTokenTotals(),
@@ -1672,9 +1811,17 @@ function buildTeamPeers(selfRemaining: number | undefined): TeamPeer[] {
   return [selfPeer, ...lanService.getPeers()]
 }
 
+function isCodexQuotaSnapshot(snapshot: UsageSnapshot): boolean {
+  return (
+    persistedState.settings.agentId === 'codex' &&
+    (snapshot.agentId === undefined || snapshot.agentId === 'codex') &&
+    snapshot.authMode === 'chatgpt'
+  )
+}
+
 // 取短窗口(5h):windowMinutes < 1440 且最短的
-function getShortWindow(): RateLimitWindowSnapshot | undefined {
-  const shorts = currentSnapshot.rateLimits.filter(
+function getShortWindow(snapshot: UsageSnapshot): RateLimitWindowSnapshot | undefined {
+  const shorts = snapshot.rateLimits.filter(
     (w) => w.windowMinutes !== undefined && w.windowMinutes < 1440
   )
   shorts.sort((a, b) => (a.windowMinutes ?? 0) - (b.windowMinutes ?? 0))
@@ -1682,8 +1829,8 @@ function getShortWindow(): RateLimitWindowSnapshot | undefined {
 }
 
 // 取长窗口(7d):windowMinutes >= 1440 且最短的
-function getLongWindow(): RateLimitWindowSnapshot | undefined {
-  const longs = currentSnapshot.rateLimits.filter(
+function getLongWindow(snapshot: UsageSnapshot): RateLimitWindowSnapshot | undefined {
+  const longs = snapshot.rateLimits.filter(
     (w) => w.windowMinutes !== undefined && w.windowMinutes >= 1440
   )
   longs.sort((a, b) => (a.windowMinutes ?? 0) - (b.windowMinutes ?? 0))
@@ -1691,24 +1838,26 @@ function getLongWindow(): RateLimitWindowSnapshot | undefined {
 }
 
 // 取本机剩余额度百分比:优先短窗口(5h 等),无短窗口则用长窗口(7d)兜底;无任何窗口返回 undefined
-function getSelfRemaining(): number | undefined {
-  const rateLimits = currentSnapshot.rateLimits
+function getSelfRemaining(snapshot: UsageSnapshot): number | undefined {
+  const rateLimits = snapshot.rateLimits
   const short = rateLimits.find((w) => w.windowMinutes === undefined || w.windowMinutes < 1440)
   if (short?.remainingPercent !== undefined) return short.remainingPercent
   const long = rateLimits.find((w) => w.windowMinutes !== undefined && w.windowMinutes >= 1440)
   return long?.remainingPercent
 }
 
-// 本机派生展示数据,广播给已连 peer(绝不包含 Codex 凭据)
+// 本机派生展示数据,广播给已连 peer(绝不包含 Codex 凭据);非 Codex 订阅不广播额度窗口
 function getLanSnapshot(): PeerSnapshot {
-  const short = getShortWindow()
-  const long = getLongWindow()
+  const snapshot = currentSnapshot
+  const showQuota = isCodexQuotaSnapshot(snapshot)
+  const short = showQuota ? getShortWindow(snapshot) : undefined
+  const long = showQuota ? getLongWindow(snapshot) : undefined
   return {
     nickname: persistedState.settings.teamNickname ?? '我',
-    authMode: currentSnapshot.authMode,
-    remainingPercent: getSelfRemaining(),
+    authMode: showQuota ? snapshot.authMode : 'api',
+    remainingPercent: showQuota ? getSelfRemaining(snapshot) : undefined,
     weeklyResetsAt: long?.resetsAt,
-    resetCreditCount: currentSnapshot.resetCredit?.availableCount,
+    resetCreditCount: showQuota ? snapshot.resetCredit?.availableCount : undefined,
     shortWindow: short
       ? { label: short.label, remainingPercent: short.remainingPercent }
       : undefined,
@@ -1746,7 +1895,7 @@ function syncLanService(): void {
       // peer 变化时把最新 peer 表合并进 snapshot 并推送前端
       setCurrentSnapshot({
         ...currentSnapshot,
-        teamPeers: buildTeamPeers(getSelfRemaining())
+        teamPeers: buildTeamPeers(currentSnapshot)
       })
       broadcastSnapshot()
     },
@@ -1801,9 +1950,11 @@ function broadcastAnnouncement(): void {
   sendToRenderers(CHANNELS.announcementUpdated, currentAnnouncement)
 }
 
-async function refreshStatus(options: { forceCredentialCheck?: boolean } = {}): Promise<void> {
+async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
+  if (isQuitting) return
   if (refreshPromise) {
-    if (options.forceCredentialCheck) credentialRefreshPending = true
+    if (options.forceCredentialCheck) pendingRefreshOptions = options
+    else if (options.queueIfBusy) pendingRefreshOptions ??= options
     return refreshPromise
   }
 
@@ -1822,24 +1973,37 @@ async function refreshStatus(options: { forceCredentialCheck?: boolean } = {}): 
   refreshTrayMenu()
 
   refreshPromise = (async () => {
+    const agentId = persistedState.settings.agentId
     perfStart('refresh:collect')
     try {
-      const agentId = persistedState.settings.agentId
-      const collected = agentId === 'codex' ? await collectUsageSnapshot() : createApiModeSnapshot()
+      const collected =
+        agentId === 'codex'
+          ? await collectUsageSnapshot()
+          : agentId === 'antigravity'
+            ? await collectAntigravityUsageSnapshot()
+            : createApiModeSnapshot(agentId)
       perfEnd('refresh:collect')
+      // 工具切换后只接收当前工具的采集结果。
+      if (persistedState.settings.agentId !== agentId) {
+        return
+      }
       // 预热三工具三窗口 token 与花费汇总,供本机排行榜与 LAN 广播同步读取
       perfStart('refresh:warm')
       await warmAllAgentUsageTotals()
       perfEnd('refresh:warm')
+      if (persistedState.settings.agentId !== agentId) {
+        return
+      }
       setCurrentSnapshot({
         ...collected,
-        teamPeers: buildTeamPeers(getSelfRemaining())
+        teamPeers: buildTeamPeers(collected)
       })
       // 本机数据变化,广播给已连 peer
       lanService.broadcastSnapshot()
     } catch (error) {
       perfEnd('refresh:collect')
       perfEnd('refresh:warm')
+      if (persistedState.settings.agentId !== agentId) return
       const message = error instanceof Error ? error.message : String(error)
       setCurrentSnapshot({
         ...currentSnapshot,
@@ -1856,11 +2020,11 @@ async function refreshStatus(options: { forceCredentialCheck?: boolean } = {}): 
       refreshTrayMenu()
       syncRefreshTimer()
       refreshPromise = undefined
-    }
 
-    if (credentialRefreshPending) {
-      credentialRefreshPending = false
-      await refreshStatus({ forceCredentialCheck: true })
+      // 文件在采集期间变化时，已读到的快照不能代替下一次读取。
+      const pending = pendingRefreshOptions
+      pendingRefreshOptions = undefined
+      if (pending) await refreshStatus(pending)
     }
   })()
 
@@ -1909,11 +2073,18 @@ function broadcastSnapshot(): void {
 }
 
 function setCurrentSnapshot(nextSnapshot: UsageSnapshot): void {
+  const snapshot = expireAntigravityQuotaSnapshot(nextSnapshot, Date.now())
   currentSnapshot = {
-    ...nextSnapshot,
-    windowKeeper: windowKeeper?.getStatus() ?? nextSnapshot.windowKeeper
+    ...snapshot,
+    antigravitySidecar: snapshot.agentId === 'antigravity' ? antigravitySidecarStatus : undefined,
+    windowKeeper: windowKeeper?.getStatus() ?? snapshot.windowKeeper
   }
-  windowKeeper?.updateSnapshot(currentSnapshot)
+  const isCodexSnapshot =
+    currentSnapshot.agentId === undefined || currentSnapshot.agentId === 'codex'
+  windowKeeper?.updateSnapshot(
+    isCodexSnapshot ? currentSnapshot : createApiModeSnapshot(currentSnapshot.agentId)
+  )
+  syncAntigravityQuotaExpiryTimer()
 }
 
 function applyWindowKeeperStatus(status: NonNullable<UsageSnapshot['windowKeeper']>): void {

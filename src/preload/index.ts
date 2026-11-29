@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import type {
   AnnouncementState,
+  AntigravitySidecarStatus,
   AppSettings,
   BootstrapPayload,
   BroadcastSendResult,
@@ -75,11 +76,17 @@ const CHANNELS = {
   islandDiagnostic: 'codex-status:island-diagnostic',
   islandOpenTask: 'codex-status:island-open-task',
   islandDismissTask: 'codex-status:island-dismiss-task',
-  openDiagLogFolder: 'codex-status:open-diag-log-folder'
+  openDiagLogFolder: 'codex-status:open-diag-log-folder',
+  antigravitySidecarStatus: 'codex-status:antigravity-sidecar-status',
+  installAntigravitySidecar: 'codex-status:install-antigravity-sidecar'
 } as const
 
 const api: CodexStatusApi = {
   openSessionCleaner: () => ipcRenderer.invoke('session-cleaner:open') as Promise<void>,
+  getAntigravitySidecarStatus: () =>
+    ipcRenderer.invoke(CHANNELS.antigravitySidecarStatus) as Promise<AntigravitySidecarStatus>,
+  installAntigravitySidecar: () =>
+    ipcRenderer.invoke(CHANNELS.installAntigravitySidecar) as Promise<AntigravitySidecarStatus>,
   bootstrap: () => ipcRenderer.invoke(CHANNELS.bootstrap) as Promise<BootstrapPayload>,
   refreshStatus: () => ipcRenderer.invoke(CHANNELS.refresh) as Promise<UsageSnapshot>,
   getNetworkEgress: (locale, force = false) =>

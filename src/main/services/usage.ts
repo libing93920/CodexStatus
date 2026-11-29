@@ -256,6 +256,9 @@ async function scanIncrementally(
   if (agentId === 'claude') {
     return incrementalScanClaude(prevFiles)
   }
+  if (agentId === 'antigravity') {
+    return { days: new Map(), events: [], files: new Map() }
+  }
   if (agentId !== 'opencode') throw new Error(`不支持的用量来源：${agentId}`)
   const cutoffMs = Date.now() - OPENCODE_SCAN_WINDOW_MS
   const live = await scanOpenCodeEvents(cutoffMs)

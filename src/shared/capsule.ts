@@ -23,8 +23,8 @@ export type PercentageMode = 'remaining' | 'used'
 export type RefreshMode = 'auto' | 'manual'
 export type LocaleCode = 'zh-CN' | 'en-US'
 export type RateLimitSource = 'official' | 'local' | 'none'
-export type AuthMode = 'chatgpt' | 'api' | 'none'
-export type AgentId = 'codex' | 'claude' | 'opencode'
+export type AuthMode = 'chatgpt' | 'api' | 'antigravity' | 'none'
+export type AgentId = 'codex' | 'claude' | 'opencode' | 'antigravity'
 export type PanelView = 'details' | 'settings' | 'team'
 
 export type RendererWindowRole = 'capsule' | 'panel' | 'island' | 'hover'
@@ -80,10 +80,15 @@ export interface RateLimitWindowSnapshot {
 }
 
 export interface UsageSnapshot {
+  /** 快照归属的 Agent 工具;缺省视为 codex(兼容旧快照与单测) */
+  agentId?: AgentId
+  antigravitySidecar?: AntigravitySidecarStatus
+  /** Sidecar 停止更新后，快照百分比的最晚有效时间。 */
+  antigravityFreshUntilMs?: number
   available: boolean
   isRefreshing: boolean
   canRefresh: boolean
-  /** Codex 模式:chatgpt=订阅 OAuth,api=API Key 或 auth.json 不存在,none=凭据异常 */
+  /** 认证/数据源模式:chatgpt=Codex 订阅,antigravity=Antigravity Sidecar 插件,api=API Key,none=凭据异常 */
   authMode: AuthMode
   generatedAt?: string
   rateLimits: RateLimitWindowSnapshot[]
@@ -368,8 +373,19 @@ export interface ShowPanelOptions {
   forceOpen?: boolean
 }
 
+export interface AntigravitySidecarStatus {
+  installed: boolean
+  installDir: string
+  quotaFilePath: string
+  /** 仅检查 CodexStatus 的环境；Antigravity 的 PATH 可能不同。 */
+  nodeOnPath?: boolean
+  error?: string
+}
+
 export interface CodexStatusApi {
   openSessionCleaner: () => Promise<void>
+  getAntigravitySidecarStatus: () => Promise<AntigravitySidecarStatus>
+  installAntigravitySidecar: () => Promise<AntigravitySidecarStatus>
   bootstrap: () => Promise<BootstrapPayload>
   refreshStatus: () => Promise<UsageSnapshot>
   getNetworkEgress: (locale: LocaleCode, force?: boolean) => Promise<NetworkEgressResult>
@@ -528,9 +544,10 @@ export function createEmptySnapshot(): UsageSnapshot {
   }
 }
 
-/** 非 Codex 工具的最小快照:无额度窗口/重置卡/雷达,固定 api 模式;用量/花费由 provider 扫描单独供给 */
-export function createApiModeSnapshot(): UsageSnapshot {
+/** 非 Codex 订阅工具的最小快照:无额度窗口/重置卡/雷达,固定 api 模式;用量/花费由 provider 扫描单独供给 */
+export function createApiModeSnapshot(agentId?: AgentId): UsageSnapshot {
   return {
+    agentId,
     available: false,
     isRefreshing: false,
     canRefresh: true,
@@ -639,7 +656,9 @@ function isDockEdge(value: unknown): value is DockEdge {
 }
 
 function isAgentId(value: unknown): value is AgentId {
-  return value === 'codex' || value === 'claude' || value === 'opencode'
+  return (
+    value === 'codex' || value === 'claude' || value === 'opencode' || value === 'antigravity'
+  )
 }
 
 function isThemeId(value: unknown): value is ThemeId {

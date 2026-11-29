@@ -299,3 +299,72 @@ test('App passes snapshot generatedAt to UsageCard', () => {
   assert.ok(generatedAt && ts.isJsxExpression(generatedAt.initializer), 'missing generatedAt prop')
   assert.equal(generatedAt.initializer.expression.getText(appFile), 'snapshot.generatedAt')
 })
+
+test('Antigravity 详情区分安装失败、等待同步和过期，Node 提示只在无可用额度时显示', () => {
+  const declaration = findNode(
+    appFile,
+    (node) =>
+      ts.isFunctionDeclaration(node) && node.name?.text === 'resolveAntigravitySidecarNotice'
+  )
+  assert.ok(declaration)
+  const { outputText } = ts.transpileModule(declaration.getText(appFile), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+  })
+  const resolveNotice = vm.runInNewContext(`${outputText}\nresolveAntigravitySidecarNotice`)
+  const status = { installed: true, nodeOnPath: false }
+  const snapshot = { available: false, rateLimits: [], issues: [], antigravitySidecar: status }
+  const waiting = resolveNotice(snapshot, 'zh-CN', { pending: false })
+  assert.equal(waiting.value, '等待同步')
+  assert.match(waiting.hint, /Antigravity .*需要 Node\.js/)
+  assert.equal(
+    resolveNotice({ ...snapshot, available: true }, 'zh-CN', { pending: false }),
+    undefined
+  )
+  const expired = resolveNotice(
+    { ...snapshot, rateLimits: [{}], officialIssue: '额度快照已过期' },
+    'zh-CN',
+    { pending: false }
+  )
+  assert.match(expired.hint, /额度快照已过期/)
+  const installFailed = resolveNotice(
+    { ...snapshot, antigravitySidecar: { installed: false, error: 'Permission denied' } },
+    'en-US',
+    { pending: false }
+  )
+  assert.equal(installFailed.value, 'Installation failed')
+  assert.equal(installFailed.hint, 'Permission denied')
+  assert.equal(installFailed.showRetry, true)
+  assert.match(
+    resolveNotice(snapshot, 'en-US', { pending: false, error: 'IPC disconnected' }).hint,
+    /IPC disconnected/
+  )
+  const installing = resolveNotice(snapshot, 'en-US', { pending: true })
+  assert.equal(installing.value, 'Installing')
+  assert.equal(installing.showRetry, true)
+})
+
+test('CodexRunway 额度重置入口只向 Codex 订阅显示', () => {
+  const guard = findNode(
+    appFile,
+    (node) =>
+      ts.isVariableDeclaration(node) && node.name.getText(appFile) === 'showCodexResetMonitor'
+  )
+  const resetLink = findNode(
+    appFile,
+    (node) =>
+      ts.isConditionalExpression(node) &&
+      node.whenTrue.getText(appFile).includes('www.codexrunway.com')
+  )
+  assert.ok(guard?.initializer)
+  assert.equal(resetLink?.condition.getText(appFile), 'showCodexResetMonitor')
+  for (const [isCodex, authMode, expected] of [
+    [true, 'chatgpt', true],
+    [true, 'api', false],
+    [false, 'antigravity', false]
+  ]) {
+    assert.equal(
+      vm.runInNewContext(guard.initializer.getText(appFile), { isCodex, snapshot: { authMode } }),
+      expected
+    )
+  }
+})

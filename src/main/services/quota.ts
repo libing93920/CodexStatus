@@ -126,6 +126,7 @@ export async function collectUsageSnapshot(): Promise<UsageSnapshot> {
   }
 
   return {
+    agentId: 'codex',
     available: hasRateLimits(rateLimits),
     isRefreshing: false,
     canRefresh: credentialLookup?.canRefresh ?? true,
@@ -800,10 +801,7 @@ function createRateLimitWindow(
   }
 }
 
-function resolveWindowLabel(
-  id: string,
-  windowMinutes: number | undefined
-): string {
+export function resolveWindowLabel(id: string, windowMinutes: number | undefined): string {
   if (windowMinutes === undefined) {
     return id
   }
