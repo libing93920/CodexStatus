@@ -6,17 +6,28 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import {
   expireAntigravityQuotaSnapshot,
+  getAntigravityGeminiQuota,
   getNextAntigravityQuotaExpiry
 } from '../src/main/services/antigravity-quota.ts'
 
 const source = await readFile(new URL('../src/main/index.ts', import.meta.url), 'utf8')
 const parsed = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true)
+const updateSettings = parsed.statements
+  .find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'registerIpcHandlers')
+  ?.body.statements.find((node) =>
+    node.getText(parsed).startsWith('ipcMain.handle(CHANNELS.updateSettings,')
+  )
+assert.ok(updateSettings)
 
 function fixtureClock() {
   let now = Date.now()
   const timers = new Map()
   return {
     Date: class extends Date {
+      constructor(value = now) {
+        super(value)
+      }
+
       static now() {
         return now
       }
@@ -42,6 +53,7 @@ function fixtureClock() {
 
 function fixture() {
   const pending = []
+  const lanSnapshots = []
   const counts = { collected: 0, antigravityCollected: 0, quotaCleared: 0 }
   const watchers = new Map()
   const clock = fixtureClock()
@@ -49,6 +61,7 @@ function fixture() {
   const quotaPath = '/isolated/quota.json'
   const runtime = vm.createContext({
     ...clock,
+    agentSelectionRevision: 0,
     refreshPromise: undefined,
     pendingRefreshOptions: undefined,
     watchedCodexAuthPath: undefined,
@@ -64,6 +77,7 @@ function fixture() {
     persistedState: { settings: { agentId: 'codex' } },
     canRefreshStatus: () => runtime.currentSnapshot.canRefresh !== false,
     expireAntigravityQuotaSnapshot,
+    getAntigravityGeminiQuota,
     getNextAntigravityQuotaExpiry,
     ensureAntigravitySidecarInstalled: async () => ({ installed: true }),
     resolveCodexAuthPath: () => authPath,
@@ -89,12 +103,25 @@ function fixture() {
       counts.antigravityCollected++
       return new Promise((resolve) => pending.push(resolve))
     },
-    warmAllAgentUsageTotals: async () => {},
+    warmAllAgentUsageTotals: async () => ({}),
     getCachedTokenTotals: () => ({}),
     getCachedCostTotals: () => ({}),
     getCachedAgentTokenTotals: () => ({}),
     app: { getVersion: () => 'test' },
-    lanService: { broadcastSnapshot: () => undefined, getPeers: () => [] },
+    CHANNELS: { updateSettings: 'updateSettings' },
+    ipcMain: { handle: (channel, handler) => (runtime[channel] = handler) },
+    queueSettingsUpdate: (update) => update(),
+    syncLaunchAtLoginPreference: (settings) => settings,
+    queuePersistState: () => undefined,
+    expireUsageCache: () => undefined,
+    createEmptySnapshot: () => snapshot('none'),
+    broadcastPreferences: () => undefined,
+    syncTeamActivity: () => undefined,
+    createPreferencesPayload: () => ({ settings: runtime.persistedState.settings }),
+    lanService: {
+      broadcastSnapshot: () => lanSnapshots.push(runtime.getLanSnapshot()),
+      getPeers: () => []
+    },
     syncCapsuleWindowBounds: () => undefined,
     syncRefreshTimer: () => undefined
   })
@@ -109,7 +136,10 @@ function fixture() {
     'clearAntigravityQuotaExpiryTimer',
     'expireCurrentAntigravityQuota',
     'buildTeamPeers',
+    'syncTeamUsageTotals',
+    'getLanSnapshot',
     'isCodexQuotaSnapshot',
+    'getSelectedGeminiQuota',
     'getSelfRemaining',
     'getShortWindow',
     'getLongWindow'
@@ -120,7 +150,7 @@ function fixture() {
     assert.ok(declaration, `missing ${name}`)
     return declaration.getText(parsed)
   })
-  const javascript = ts.transpileModule(functions.join('\n'), {
+  const javascript = ts.transpileModule([...functions, updateSettings.getText(parsed)].join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
   }).outputText
   vm.runInContext(javascript, runtime)
@@ -128,6 +158,7 @@ function fixture() {
     runtime,
     counts,
     pending,
+    lanSnapshots,
     clock,
     changeAuth: (...args) => watchers.get(authPath)(...args),
     changeQuota: (...args) => watchers.get(quotaPath)(...args)
@@ -169,6 +200,30 @@ test('普通并发刷新复用现有任务，不额外扫描', async () => {
   assert.equal(current.counts.collected, 1)
 })
 
+test('刷新期间的手动 Token 重查会补跑且保留同时到达的凭据刷新', async () => {
+  const current = fixture()
+  const { runtime } = current
+  const rechecks = []
+  runtime.persistedState.settings.agentId = 'antigravity'
+  runtime.warmAllAgentUsageTotals = async (options) => {
+    rechecks.push(options.recheckAntigravity === true)
+    return {}
+  }
+
+  const first = runtime.refreshStatus()
+  const manual = runtime.refreshStatus({ recheckAntigravity: true })
+  const credential = runtime.refreshStatus({ forceCredentialCheck: true })
+  current.pending.shift()(snapshot('antigravity', { agentId: 'antigravity' }))
+  await new Promise(setImmediate)
+  assert.deepEqual(rechecks, [false])
+  assert.equal(current.counts.antigravityCollected, 2)
+  assert.equal(current.counts.quotaCleared, 1)
+
+  current.pending.shift()(snapshot('antigravity', { agentId: 'antigravity' }))
+  await Promise.all([first, manual, credential])
+  assert.deepEqual(rechecks, [false, true])
+})
+
 test('采集后的额度文件变更会合并补刷，在手动模式也读取新值', async () => {
   const current = fixture()
   current.runtime.persistedState.settings = { agentId: 'antigravity', refreshMode: 'manual' }
@@ -187,8 +242,8 @@ test('采集后的额度文件变更会合并补刷，在手动模式也读取�
 
   current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
   current.changeQuota({ mtimeMs: 3, size: 20 }, { mtimeMs: 2, size: 20 })
-  current.runtime.warmAllAgentUsageTotals = async () => {}
-  finishWarmup()
+  current.runtime.warmAllAgentUsageTotals = async () => ({})
+  finishWarmup({})
   await new Promise(setImmediate)
   assert.equal(current.counts.antigravityCollected, 2)
   current.pending.shift()(
@@ -201,36 +256,82 @@ test('采集后的额度文件变更会合并补刷，在手动模式也读取�
 })
 
 test('手动模式在窗口重置和 Sidecar 同步超时各自到期时清除旧额度', () => {
-  const { runtime, clock, counts } = fixture()
+  const { runtime, clock, counts, lanSnapshots } = fixture()
   runtime.persistedState.settings = { agentId: 'antigravity', refreshMode: 'manual' }
   const now = clock.Date.now()
-  runtime.setCurrentSnapshot(
-    snapshot('antigravity', {
-      agentId: 'antigravity',
-      available: true,
-      antigravityFreshUntilMs: now + 120_000,
-      rateLimits: [
-        {
-          remainingPercent: 12,
-          usedPercent: 88,
-          resetsAt: new Date(now + 60_000).toISOString(),
-          resetsInSeconds: 60
-        },
-        { remainingPercent: 30, usedPercent: 70 }
-      ]
-    })
-  )
+  const quota = snapshot('antigravity', {
+    agentId: 'antigravity',
+    available: true,
+    antigravityFreshUntilMs: now + 120_000,
+    rateLimits: [
+      {
+        id: 'ag:Gemini:300',
+        remainingPercent: 12,
+        usedPercent: 88,
+        resetsAt: new Date(now + 60_000).toISOString(),
+        resetsInSeconds: 60
+      },
+      { id: 'ag:Gemini:10080', remainingPercent: 30, usedPercent: 70 }
+    ]
+  })
+  runtime.setCurrentSnapshot({ ...quota, teamPeers: runtime.buildTeamPeers(quota) })
+  assert.deepEqual(runtime.getLanSnapshot().antigravityGeminiQuota, {
+    '5h': { remainingPercent: 12, validUntilMs: now + 60_000 },
+    '7d': { remainingPercent: 30, validUntilMs: now + 120_000 }
+  })
   clock.advanceTo(now + 60_000)
   assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, undefined)
   assert.equal(runtime.currentSnapshot.rateLimits[0].resetsInSeconds, 0)
   assert.equal(runtime.currentSnapshot.rateLimits[1].remainingPercent, 30)
   assert.match(runtime.currentSnapshot.officialIssue, /部分窗口/)
+  const weeklyOnly = { '7d': { remainingPercent: 30, validUntilMs: now + 120_000 } }
+  assert.deepEqual(runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota, weeklyOnly)
+  assert.deepEqual(lanSnapshots[0].antigravityGeminiQuota, weeklyOnly)
+  assert.equal(lanSnapshots[0].longWindow, undefined)
 
   clock.advanceTo(now + 120_000)
   assert.equal(runtime.currentSnapshot.available, false)
   assert.equal(runtime.currentSnapshot.rateLimits[1].usedPercent, undefined)
   assert.match(runtime.currentSnapshot.officialIssue, /同步超时/)
+  assert.equal(runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota, undefined)
+  assert.equal(lanSnapshots.length, 2)
+  assert.equal(lanSnapshots[1].antigravityGeminiQuota, undefined)
   assert.equal(counts.antigravityCollected, 0)
+})
+
+test('设置切换立即撤下旧 Gemini 额度，切走再切回也丢弃先前采集结果', async () => {
+  const { runtime, clock, counts, pending, lanSnapshots } = fixture()
+  runtime.persistedState.settings = { agentId: 'antigravity', island: { enabled: false } }
+  const geminiSnapshot = (remainingPercent) =>
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: clock.Date.now() + 120_000,
+      rateLimits: [{ id: 'ag:Gemini:10080', remainingPercent }]
+    })
+  const original = geminiSnapshot(17)
+  runtime.setCurrentSnapshot({ ...original, teamPeers: runtime.buildTeamPeers(original) })
+  const outdatedRefresh = runtime.refreshStatus()
+  await runtime.updateSettings({}, { agentId: 'codex' })
+  assert.equal(runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota, undefined)
+  assert.equal(lanSnapshots.length, 1)
+  assert.equal(lanSnapshots[0].antigravityGeminiQuota, undefined)
+
+  await runtime.updateSettings({}, { agentId: 'antigravity' })
+  assert.equal(lanSnapshots.length, 2)
+  pending.shift()(original)
+  await new Promise(setImmediate)
+  assert.equal(counts.antigravityCollected, 2)
+  assert.equal(lanSnapshots.length, 2)
+
+  pending.shift()(geminiSnapshot(91))
+  await outdatedRefresh
+  assert.equal(lanSnapshots.length, 3)
+  assert.equal(lanSnapshots[2].antigravityGeminiQuota['7d'].remainingPercent, 91)
+  assert.equal(
+    runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota['7d'].remainingPercent,
+    91
+  )
 })
 
 test('Sidecar 安装结果立即发布，失败后可用同一入口重试', async () => {
@@ -286,7 +387,7 @@ test('汇总期间切回 Codex 时首份新快照使用 Codex 本人额度', asy
 
   current.runtime.persistedState.settings.agentId = 'codex'
   const queuedRefresh = current.runtime.refreshStatus({ forceCredentialCheck: true })
-  current.runtime.warmAllAgentUsageTotals = async () => {}
+  current.runtime.warmAllAgentUsageTotals = async () => ({})
   finishWarmup()
   await new Promise(setImmediate)
   assert.equal(current.counts.collected, 1)
@@ -299,6 +400,101 @@ test('汇总期间切回 Codex 时首份新快照使用 Codex 本人额度', asy
   await Promise.all([oldRefresh, queuedRefresh])
   assert.equal(current.runtime.currentSnapshot.teamPeers[0].authMode, 'chatgpt')
   assert.equal(current.runtime.currentSnapshot.teamPeers[0].remainingPercent, 73)
+})
+
+test('快速切走再切回 Antigravity 时不发布已过期的用量刷新', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings.agentId = 'antigravity'
+  const warmup = Promise.withResolvers()
+  runtime.warmAllAgentUsageTotals = () => warmup.promise
+  const outdatedRefresh = runtime.refreshStatus()
+  current.pending.shift()(snapshot('antigravity', { agentId: 'antigravity' }))
+  await new Promise(setImmediate)
+
+  runtime.persistedState.settings.agentId = 'codex'
+  const switched = runtime.refreshStatus({ forceCredentialCheck: true })
+  runtime.persistedState.settings.agentId = 'antigravity'
+  const switchedBack = runtime.refreshStatus({ forceCredentialCheck: true })
+  runtime.warmAllAgentUsageTotals = async () => ({})
+  warmup.resolve(undefined)
+
+  await new Promise(setImmediate)
+  assert.equal(current.counts.antigravityCollected, 2)
+  assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, undefined)
+  current.pending.shift()(snapshot('antigravity', { agentId: 'antigravity' }))
+  await Promise.all([outdatedRefresh, switched, switchedBack])
+  assert.ok(runtime.currentSnapshot.tokenUsageUpdatedAt)
+})
+
+test('额度采集期间快速切走再切回时，局域网只收到新采集结果', async () => {
+  const current = fixture()
+  const { runtime } = current
+  const outdatedRefresh = runtime.refreshStatus()
+  runtime.persistedState.settings.agentId = 'antigravity'
+  runtime.agentSelectionRevision += 1
+  const switched = runtime.refreshStatus({ forceCredentialCheck: true })
+  runtime.persistedState.settings.agentId = 'codex'
+  runtime.agentSelectionRevision += 1
+  const switchedBack = runtime.refreshStatus({ forceCredentialCheck: true })
+  const quota = (remainingPercent) =>
+    snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimits: [{ id: 'primary', label: '5h', windowMinutes: 300, remainingPercent }]
+    })
+  current.pending.shift()(quota(17))
+  await new Promise(setImmediate)
+  assert.equal(current.counts.collected, 2)
+  assert.equal(current.lanSnapshots.length, 0)
+
+  current.pending.shift()(quota(91))
+  await Promise.all([outdatedRefresh, switched, switchedBack])
+  assert.deepEqual(
+    current.lanSnapshots.map((entry) => entry.remainingPercent),
+    [91]
+  )
+})
+
+test('明细补扫后同步本机和局域网排行，不重复广播或重启明细读取', () => {
+  const { runtime, lanSnapshots } = fixture()
+  runtime.persistedState.settings.agentId = 'antigravity'
+  runtime.currentSnapshot = snapshot('antigravity', {
+    agentId: 'antigravity',
+    tokenUsageUpdatedAt: 'before'
+  })
+  const before = { '1d': { antigravity: 20 } }
+  runtime.getCachedAgentTokenTotals = () => before
+  runtime.currentSnapshot.teamPeers = runtime.buildTeamPeers(runtime.currentSnapshot)
+  const recovered = { '1d': { antigravity: 30 } }
+  runtime.getCachedAgentTokenTotals = () => recovered
+  runtime.getCachedTokenTotals = () => ({ '1d': 30 })
+
+  runtime.syncTeamUsageTotals()
+  runtime.syncTeamUsageTotals()
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsageByAgent, recovered)
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsage['1d'], 30)
+  assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, 'before')
+  assert.equal(lanSnapshots.length, 1)
+  assert.equal(lanSnapshots[0].tokenUsageByAgent, recovered)
+  assert.equal(lanSnapshots[0].tokenUsage['1d'], 30)
+})
+
+test('Antigravity 额度时间不变时仍更新本地 Token 汇总时间', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings.agentId = 'antigravity'
+  const quota = snapshot('antigravity', {
+    agentId: 'antigravity',
+    generatedAt: '2026-11-29T00:00:00.000Z'
+  })
+  for (const at of ['2026-11-29T00:01:00.000Z', '2026-11-29T00:02:00.000Z']) {
+    runtime.advanceTo(Date.parse(at))
+    const refresh = runtime.refreshStatus()
+    current.pending.shift()(quota)
+    await refresh
+    assert.equal(runtime.currentSnapshot.generatedAt, quota.generatedAt)
+    assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, at)
+  }
 })
 
 test('auth.json 删除和重建都会清理订阅缓存并强制刷新', async () => {

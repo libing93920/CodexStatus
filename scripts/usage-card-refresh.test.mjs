@@ -12,8 +12,13 @@ const usageSource = await readFile(
   resolve(repositoryRoot, 'src/renderer/src/components/usage.tsx'),
   'utf8'
 )
+const controlsSource = await readFile(
+  resolve(repositoryRoot, 'src/renderer/src/components/controls.tsx'),
+  'utf8'
+)
 const appSource = await readFile(resolve(repositoryRoot, 'src/renderer/src/App.tsx'), 'utf8')
 const appFile = ts.createSourceFile('App.tsx', appSource, ts.ScriptTarget.Latest, true)
+const element = (type, props) => ({ type, props })
 
 function findNode(root, predicate) {
   if (predicate(root)) return root
@@ -22,6 +27,20 @@ function findNode(root, predicate) {
     if (found) return found
   }
   return undefined
+}
+
+function loadRendererModule(source, globals) {
+  const module = { exports: {} }
+  const context = vm.createContext({ exports: module.exports, module, ...globals })
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX
+    }
+  }).outputText
+  vm.runInContext(compiled, context)
+  return module.exports
 }
 
 function createUsageCardHarness(codexStatus) {
@@ -62,7 +81,6 @@ function createUsageCardHarness(codexStatus) {
     }
   }
 
-  const element = (type, props) => ({ type, props })
   const copy = {
     usage: 'Usage',
     usage1d: '1d',
@@ -83,10 +101,7 @@ function createUsageCardHarness(codexStatus) {
     modelUsage: 'Models',
     modelOther: 'Other'
   }
-  const module = { exports: {} }
-  const context = vm.createContext({
-    exports: module.exports,
-    module,
+  const components = loadRendererModule(usageSource, {
     require(name) {
       if (name === 'react') return react
       if (name === 'react/jsx-runtime') return { jsx: element, jsxs: element }
@@ -109,21 +124,13 @@ function createUsageCardHarness(codexStatus) {
       if (name === './icons') return { ChevronDownIcon: () => null, WindowKeeperIcon: () => null }
       throw new Error(`unexpected module: ${name}`)
     },
-    window: { codexStatus, clearTimeout: () => 0 }
+    window: { codexStatus, clearTimeout: () => 0, setTimeout: () => 1 }
   })
-  const compiled = ts.transpileModule(usageSource, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-      jsx: ts.JsxEmit.ReactJSX
-    }
-  }).outputText
-  vm.runInContext(compiled, context)
 
   function render(props) {
     hookIndex = 0
     scheduledEffects = []
-    const tree = module.exports.UsageCard(props)
+    const tree = components.UsageCard(props)
     return { tree, effects: scheduledEffects }
   }
 
@@ -135,24 +142,16 @@ function createUsageCardHarness(codexStatus) {
     }
   }
 
-  return { render, commit, exports: module.exports }
+  return { render, commit, exports: components }
 }
 
 function findElement(root, predicate) {
   if (!root || typeof root !== 'object') return undefined
   if (predicate(root)) return root
-  const props = root.props
-  if (!props) return undefined
-  for (const value of Object.values(props)) {
-    if (Array.isArray(value)) {
-      for (const child of value) {
-        const found = findElement(child, predicate)
-        if (found) return found
-      }
-    } else {
-      const found = findElement(value, predicate)
-      if (found) return found
-    }
+  const children = Array.isArray(root) ? root : Object.values(root.props ?? {})
+  for (const child of children) {
+    const found = findElement(child, predicate)
+    if (found) return found
   }
   return undefined
 }
@@ -217,6 +216,48 @@ test('token usage refreshes for each snapshot and ignores results from an older 
 
   const currentView = harness.render(nextProps)
   assert.equal(costValue(currentView, harness.exports), '$222')
+})
+
+test('预设区间保留上次成功结果，成功返回空用量时清除旧数据', async () => {
+  let response = (window) => {
+    if (window === '7d') return Promise.reject(new Error('temporary read failure'))
+    const overview = usageOverview(1.25)
+    overview.models = [{ model: 'model', total: 150, cost: 1.25 }]
+    return Promise.resolve(overview)
+  }
+  const harness = createUsageCardHarness({
+    getTokenUsage: (window) => response(window),
+    getSpendUsage: () => Promise.resolve({ available: false })
+  })
+  const props = { locale: 'en-US', authMode: 'api' }
+  const refresh = async (generatedAt) => {
+    const nextProps = { ...props, generatedAt }
+    harness.commit(harness.render(nextProps).effects)
+    await flushPromises()
+    return harness.render(nextProps)
+  }
+  const emptyText = (view) =>
+    findElement(view.tree, (node) => node.props?.className === 'usage-card__empty')?.props.children
+
+  const initial = await refresh('initial')
+  assert.equal(costValue(initial, harness.exports), '$1.25')
+  response = () => Promise.reject(new Error('database is locked'))
+  const duringLock = await refresh('locked')
+  assert.equal(costValue(duringLock, harness.exports), '$1.25')
+  assert.ok(findElement(duringLock.tree, (node) => node.type === harness.exports.ModelLeaderboard))
+
+  const selector = findElement(duringLock.tree, (node) => Array.isArray(node.props?.options))
+  selector.props.onChange('7d')
+  assert.equal(emptyText(harness.render({ ...props, generatedAt: 'locked' })), 'Empty')
+  selector.props.onChange('1d')
+
+  response = () => Promise.resolve({ ...usageOverview(0), available: false, days: [] })
+  const afterUnlock = await refresh('unlocked')
+  assert.equal(emptyText(afterUnlock), 'Empty')
+  assert.equal(
+    findElement(afterUnlock.tree, (node) => node.type === harness.exports.ModelLeaderboard),
+    undefined
+  )
 })
 
 test('real spend is cleared outside API mode and unavailable API spend falls back to estimate', async () => {
@@ -287,17 +328,183 @@ test('real spend is cleared outside API mode and unavailable API spend falls bac
   assert.equal(realSpendHint(unavailableBillingView), false)
 })
 
-test('App passes snapshot generatedAt to UsageCard', () => {
+test('Antigravity 用量卡在预设和自定义区间只展示 Token', async () => {
+  const overview = usageOverview(7)
+  overview.models = [{ model: 'gemini', total: 150, cost: 7 }]
+  const harness = createUsageCardHarness({
+    getTokenUsage(window) {
+      return Promise.resolve(
+        window === '1d'
+          ? overview
+          : { ...overview, days: [...overview.days, { ...overview.days[0], date: '2026-10-20' }] }
+      )
+    },
+    getTokenUsageRange: () => Promise.resolve(overview),
+    getSpendUsage: () => assert.fail('Token-only usage must not request billed spend')
+  })
+  const props = { locale: 'en-US', authMode: 'api', showCost: false }
+  harness.commit(harness.render(props).effects)
+  await flushPromises()
+
+  const presetView = harness.render(props)
+  const summary = findElement(
+    presetView.tree,
+    (node) => node.props?.className === 'usage-summary usage-summary--tokens-only'
+  )
+  assert.ok(summary)
+  assert.equal(summary.props.children.filter(Boolean).length, 4)
+  assert.ok(findElement(presetView.tree, (node) => node.type === harness.exports.UsageBar))
+  const leaderboard = findElement(
+    presetView.tree,
+    (node) => node.type === harness.exports.ModelLeaderboard
+  )
+  const modelTree = harness.exports.ModelLeaderboard(leaderboard.props)
+  const modelMeta = findElement(modelTree, (node) => node.props?.className === 'model-board__meta')
+  assert.equal(modelMeta.props.children, '100% · 150')
+
+  const selector = findElement(presetView.tree, (node) => Array.isArray(node.props?.options))
+  selector.props.onChange('7d')
+  const chartView = harness.render(props)
+  const column = findElement(chartView.tree, (node) => node.props?.className === 'usage-chart__col')
+  column.props.onMouseEnter()
+  const tooltip = findElement(
+    harness.render(props).tree,
+    (node) => node.type === harness.exports.UsageTooltip
+  )
+  const tooltipTree = harness.exports.UsageTooltip(tooltip.props)
+  assert.equal(
+    findElement(tooltipTree, (node) => node.props?.className?.includes('usage-tooltip__cost')),
+    undefined
+  )
+
+  selector.props.onChange('custom')
+  const range = findElement(
+    harness.render(props).tree,
+    (node) => node.type === harness.exports.RangePanel
+  )
+  range.props.onCustom(1, 2)
+  harness.commit(harness.render(props).effects)
+  await flushPromises()
+  const customView = harness.render(props)
+  assert.equal(costValue(customView, harness.exports), undefined)
+  assert.equal(
+    findElement(customView.tree, (node) => node.props?.className === 'usage-card__spend-hint'),
+    undefined
+  )
+  assert.ok(findElement(customView.tree, (node) => node.type === harness.exports.UsageBar))
+})
+
+test('自定义区间刷新时保留结果，更换区间后忽略旧请求', async () => {
+  const requests = []
+  const harness = createUsageCardHarness({
+    getTokenUsage: () => Promise.resolve(usageOverview(0)),
+    getTokenUsageRange(startMs, endMs) {
+      return new Promise((resolve, reject) => requests.push({ startMs, endMs, resolve, reject }))
+    }
+  })
+  let props = { locale: 'en-US', authMode: 'antigravity', showCost: false, generatedAt: 'first' }
+  const render = () => {
+    const view = harness.render(props)
+    harness.commit(view.effects)
+    return view.tree
+  }
+  const selectRange = (startMs, endMs) => {
+    findElement(render(), (node) => Array.isArray(node.props?.options)).props.onChange('custom')
+    findElement(render(), (node) => node.type === harness.exports.RangePanel).props.onCustom(
+      startMs,
+      endMs
+    )
+    render()
+  }
+  const modelTotal = () =>
+    findElement(render(), (node) => node.type === harness.exports.ModelLeaderboard)?.props.models[0]
+      .total
+  const complete = async (index, total) => {
+    const overview = usageOverview(0)
+    overview.models = [{ model: 'gemini', total, cost: 0 }]
+    requests[index].resolve(overview)
+    await flushPromises()
+  }
+
+  selectRange(1, 2)
+  await complete(0, 150)
+  props = { ...props, generatedAt: 'second' }
+  assert.equal(modelTotal(), 150)
+  await complete(1, 225)
+  assert.equal(modelTotal(), 225)
+
+  props = { ...props, generatedAt: 'failed' }
+  render()
+  requests[2].reject(new Error('temporary read failure'))
+  await flushPromises()
+  assert.equal(modelTotal(), 225)
+
+  props = { ...props, generatedAt: 'third' }
+  render()
+  selectRange(2, 3)
+  assert.equal(modelTotal(), undefined)
+  assert.deepEqual(
+    requests.map(({ startMs, endMs }) => [startMs, endMs]),
+    [
+      [1, 2],
+      [1, 2],
+      [1, 2],
+      [1, 2],
+      [2, 3]
+    ]
+  )
+  await complete(4, 400)
+  await complete(3, 999)
+  assert.equal(modelTotal(), 400)
+})
+
+test('团队用量提示区分 Antigravity 未上报和显式零用量', () => {
+  const { TeamUsageRow } = loadRendererModule(controlsSource, {
+    require(name) {
+      if (name === 'react/jsx-runtime') return { jsx: element, jsxs: element }
+      if (name === '../formatters') return { formatCompactTokensDisplay: String }
+      return {}
+    }
+  })
+  for (const [tokensByAgent, expected] of [
+    [{ codex: 5 }, '--'],
+    [{ codex: 5, antigravity: 0 }, '0'],
+    [{ codex: 5, antigravity: 20 }, '20']
+  ]) {
+    const tree = TeamUsageRow({ rank: 1, tokensByAgent, maxValue: 25, locale: 'en-US' })
+    const tooltip = findElement(tree, (node) => node.props?.role === 'tooltip')
+    const row = findElement(
+      tooltip,
+      (node) =>
+        node.props?.className === 'team-row__tooltip-row' &&
+        node.props.children[1].props.children === 'Antigravity'
+    )
+    assert.equal(row.props.children[2].props.children, expected)
+  }
+})
+
+test('App 按 Agent 重置用量卡，Antigravity 使用独立用量时间戳', () => {
   const usageCard = findNode(
     appFile,
     (node) => ts.isJsxSelfClosingElement(node) && node.tagName.getText(appFile) === 'UsageCard'
   )
   assert.ok(usageCard, 'missing UsageCard render')
-  const generatedAt = usageCard.attributes.properties.find(
-    (attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(appFile) === 'generatedAt'
-  )
-  assert.ok(generatedAt && ts.isJsxExpression(generatedAt.initializer), 'missing generatedAt prop')
-  assert.equal(generatedAt.initializer.expression.getText(appFile), 'snapshot.generatedAt')
+  const prop = (name) => {
+    const attribute = usageCard.attributes.properties.find(
+      (item) => ts.isJsxAttribute(item) && item.name.getText(appFile) === name
+    )
+    assert.ok(attribute && ts.isJsxExpression(attribute.initializer), `missing ${name} prop`)
+    return attribute.initializer.expression.getText(appFile)
+  }
+  assert.equal(prop('key'), 'settings.agentId')
+  const snapshot = { tokenUsageUpdatedAt: 'tokens-time', generatedAt: 'quota-time' }
+  for (const [isAntigravity, expectedTime] of [
+    [true, 'tokens-time'],
+    [false, 'quota-time']
+  ]) {
+    assert.equal(vm.runInNewContext(prop('generatedAt'), { isAntigravity, snapshot }), expectedTime)
+    assert.equal(vm.runInNewContext(prop('showCost'), { isAntigravity }), !isAntigravity)
+  }
 })
 
 test('Antigravity 详情区分安装失败、等待同步和过期，Node 提示只在无可用额度时显示', () => {

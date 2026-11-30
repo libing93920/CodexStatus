@@ -668,17 +668,39 @@ function App(): React.JSX.Element {
     settings.theme,
     settings.locale
   ])
-  // 团队额度排行榜:主键 7d(长窗口)剩余降序,7d 相同则次键 5h(短窗口)剩余降序;缺窗口视为最低排末尾。API Key 无订阅额度(恒 0),不参与额度排行
-  const teamPeers = [...(snapshot.teamPeers ?? [])]
-    .filter((peer) => peer.authMode !== 'api')
-    .sort((a, b) => {
-      const aLong = a.longWindow?.remainingPercent ?? -1
-      const bLong = b.longWindow?.remainingPercent ?? -1
-      if (bLong !== aLong) return bLong - aLong
-      const aShort = a.shortWindow?.remainingPercent ?? -1
-      const bShort = b.shortWindow?.remainingPercent ?? -1
-      return bShort - aShort
-    })
+  // 先比较 7d，再比较 5h。缺项排在有效的 0% 之后。
+  const teamQuotaPeers = isAntigravity
+    ? (snapshot.teamPeers ?? [])
+        .flatMap((peer) => {
+          const shortRemaining = peer.antigravityGeminiQuota?.['5h']?.remainingPercent
+          const longRemaining = peer.antigravityGeminiQuota?.['7d']?.remainingPercent
+          if (shortRemaining === undefined && longRemaining === undefined) return []
+          return [
+            {
+              ...peer,
+              shortWindow: { label: '5h', remainingPercent: shortRemaining },
+              longWindow: { label: '7d', remainingPercent: longRemaining },
+              remainingPercent: longRemaining ?? shortRemaining
+            }
+          ]
+        })
+        .sort((a, b) => {
+          const byLong =
+            (b.longWindow.remainingPercent ?? -1) - (a.longWindow.remainingPercent ?? -1)
+          const byShort =
+            (b.shortWindow.remainingPercent ?? -1) - (a.shortWindow.remainingPercent ?? -1)
+          return byLong || byShort || a.id.localeCompare(b.id)
+        })
+    : [...(snapshot.teamPeers ?? [])]
+        .filter((peer) => peer.authMode !== 'api')
+        .sort((a, b) => {
+          const aLong = a.longWindow?.remainingPercent ?? -1
+          const bLong = b.longWindow?.remainingPercent ?? -1
+          if (bLong !== aLong) return bLong - aLong
+          const aShort = a.shortWindow?.remainingPercent ?? -1
+          const bShort = b.shortWindow?.remainingPercent ?? -1
+          return bShort - aShort
+        })
   // Token 消耗排行榜:按选中窗口 token 总量降序(undefined 排末尾);横条按窗口内最大值归一化
   const teamTokenPeers = [...(snapshot.teamPeers ?? [])].sort((a, b) => {
     const at = a.tokenUsage?.[teamUsageWindow] ?? -1
@@ -699,10 +721,11 @@ function App(): React.JSX.Element {
     0,
     ...teamCostPeers.map((peer) => peer.costUsage?.[teamUsageWindow] ?? 0)
   )
-  const isQuotaTeamBoardAvailable = isCodex && snapshot.authMode === 'chatgpt'
+  const isQuotaTeamBoardAvailable = isAntigravity || (isCodex && snapshot.authMode === 'chatgpt')
   const effectiveTeamBoardMode =
     !isQuotaTeamBoardAvailable && teamBoardMode === 'quota' ? 'tokens' : teamBoardMode
   const isTeamUsageBoard = effectiveTeamBoardMode !== 'quota'
+  const teamQuotaTitle = isAntigravity ? copy.teamGeminiBoard : copy.teamBoard
   const teamUsagePeers = effectiveTeamBoardMode === 'cost' ? teamCostPeers : teamTokenPeers
   const teamUsageMax = effectiveTeamBoardMode === 'cost' ? teamCostMax : teamTokenMax
   // 本机 peer 标识:供回声过滤(自己发的消息只进 panel 流,不驱动胶囊切换)
@@ -1747,13 +1770,13 @@ function App(): React.JSX.Element {
                 </div>
               ) : null}
 
-              {!isAntigravity ? (
-                <UsageCard
-                  authMode={snapshot.authMode}
-                  generatedAt={snapshot.generatedAt}
-                  locale={settings.locale}
-                />
-              ) : null}
+              <UsageCard
+                key={settings.agentId}
+                authMode={snapshot.authMode}
+                generatedAt={isAntigravity ? snapshot.tokenUsageUpdatedAt : snapshot.generatedAt}
+                locale={settings.locale}
+                showCost={!isAntigravity}
+              />
 
               <div className="panel__rows">
                 {antigravityNotice ? (
@@ -1900,11 +1923,15 @@ function App(): React.JSX.Element {
                       />
                     </div>
                   )}
-                  <div className="panel__header panel__header--team">
+                  <div
+                    className={`panel__header panel__header--team${
+                      isAntigravity && !isTeamUsageBoard ? ' panel__header--gemini' : ''
+                    }`}
+                  >
                     <div>
                       <h2 className="panel__title">
                         {effectiveTeamBoardMode === 'quota'
-                          ? copy.teamBoard
+                          ? teamQuotaTitle
                           : effectiveTeamBoardMode === 'cost'
                             ? copy.teamCostBoard
                             : copy.teamTokenBoard}
@@ -1982,9 +2009,9 @@ function App(): React.JSX.Element {
                         </p>
                       )}
                     </>
-                  ) : teamPeers.length > 0 ? (
-                    <div className="team-board" key="quota">
-                      {teamPeers.map((peer, index) => (
+                  ) : teamQuotaPeers.length > 0 ? (
+                    <div className="team-board" key={isAntigravity ? 'quota-gemini' : 'quota'}>
+                      {teamQuotaPeers.map((peer, index) => (
                         <TeamRow
                           key={peer.id}
                           isSelf={peer.isSelf}
@@ -1996,6 +2023,7 @@ function App(): React.JSX.Element {
                           resetCreditCount={peer.resetCreditCount}
                           appVersion={peer.appVersion}
                           theme={settings.theme}
+                          variant={isAntigravity ? 'gemini' : 'codex'}
                           isLatestVersion={
                             peer.appVersion !== undefined && maxAppVersion !== undefined
                               ? compareSemver(peer.appVersion, maxAppVersion) === 0
@@ -2006,7 +2034,7 @@ function App(): React.JSX.Element {
                     </div>
                   ) : (
                     <p className="team-empty" key="quota-empty">
-                      {copy.teamEmpty}
+                      {isAntigravity ? copy.teamGeminiEmpty : copy.teamEmpty}
                     </p>
                   )}
 

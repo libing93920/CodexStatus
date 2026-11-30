@@ -560,9 +560,9 @@
   transform: scaleX(-1);
 }
 
-/* 用量汇总:去卡片底,五列文字按内容宽两端对齐(对齐参考 .usage-summary) */
+/* 用量汇总：去卡片底，文字按内容宽两端对齐。 */
 [data-theme='inksong'] .usage-summary {
-  grid-template-columns: repeat(5, auto);
+  --usage-summary-column-width: auto;
   justify-content: space-between;
   gap: 0;
   margin: 12px 2px 4px;

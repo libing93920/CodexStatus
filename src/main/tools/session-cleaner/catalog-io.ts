@@ -128,14 +128,21 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+export function ignoreMissingPath(error: unknown): undefined {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+  throw error
+}
+
 export function checkAbort(signal?: AbortSignal): void {
   signal?.throwIfAborted()
 }
 
-/** 无效 UTF-8 必须失败；替换成 U+FFFD 会把损坏记录误判为可回收的有效 JSON。 */
+/** 清理器默认拒绝无效 UTF-8，避免把损坏记录误判为可回收的有效 JSON。 */
 export async function* readUtf8Lines(
   filePath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  invalidUtf8: 'reject-file' | 'skip-line' = 'reject-file'
 ): AsyncGenerator<string, void> {
   const input = createReadStream(filePath, { signal, highWaterMark: READ_CHUNK_BYTES })
   const compressed = filePath.endsWith('.jsonl.zst') ? createZstdDecompress() : undefined
@@ -147,7 +154,14 @@ export async function* readUtf8Lines(
   try {
     for await (const line of byteLines(compressed ?? input)) {
       checkAbort(signal)
-      yield decoder.decode(line)
+      let decoded: string
+      try {
+        decoded = decoder.decode(line)
+      } catch (error) {
+        if (invalidUtf8 === 'skip-line') continue
+        throw error
+      }
+      yield decoded
     }
   } finally {
     input.destroy()

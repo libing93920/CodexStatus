@@ -207,10 +207,16 @@
 }
 
 .usage-summary {
+  --usage-summary-columns: 5;
+  --usage-summary-column-width: minmax(0, 1fr);
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--usage-summary-columns), var(--usage-summary-column-width));
   gap: 6px;
   margin-top: 12px;
+}
+
+.usage-summary--tokens-only {
+  --usage-summary-columns: 4;
 }
 
 .usage-summary__item {

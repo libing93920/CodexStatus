@@ -57,6 +57,10 @@
   align-items: start;
 }
 
+.team-row--gemini {
+  grid-template-columns: 28px minmax(0, 1fr) minmax(96px, 1.2fr);
+}
+
 .team-row--dual .team-row__rank {
   grid-column: 1;
   grid-row: 1 / 3;
@@ -258,6 +262,10 @@
   grid-template-columns: 36px minmax(0, 1fr) 40px;
   align-items: center;
   gap: 6px;
+}
+
+.team-row--gemini .team-row__window {
+  grid-template-columns: 28px minmax(0, 1fr) 48px;
 }
 
 .team-row__window-label {
@@ -858,6 +866,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.panel__header--gemini > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .team__refresh {

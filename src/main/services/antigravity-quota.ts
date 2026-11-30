@@ -1,7 +1,12 @@
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { RateLimitWindowSnapshot, UsageSnapshot } from '../../shared/capsule'
+import type {
+  AntigravityGeminiQuota,
+  AntigravityGeminiQuotaWindow,
+  RateLimitWindowSnapshot,
+  UsageSnapshot
+} from '../../shared/capsule'
 import { logDiag } from './diag-log.ts'
 import {
   getNonNegativeNumber,
@@ -12,6 +17,16 @@ import {
 } from './quota.ts'
 
 const ANTIGRAVITY_SOURCE_HOST = 'Antigravity Sidecar'
+const GEMINI_GROUP_NAME = 'Gemini'
+const THIRD_PARTY_GROUP_NAME = 'Claude/GPT'
+const GEMINI_QUOTA_LABEL =
+  /^gemini(?: models|[ -]\d+(?:\.\d+)*(?:[ -](?:pro|flash|neon)(?:[ -]high| \(high\))?)?)?$/
+const THIRD_PARTY_QUOTA_LABEL = /claude|sonnet|opus|gpt|openai/
+const THIRD_PARTY_WINDOW_PREFIX = '3p-'
+const WINDOW_LABEL_FIELDS = ['window', 'windowType', 'period', 'displayName', 'display_name', 'id']
+const WEEKLY_WINDOW_LABELS = new Set(['week', 'weekly', '7d', '周', 'gemini-weekly'])
+const FIVE_HOUR_WINDOW_LABELS = new Set(['5h', 'five_hour', 'session', 'gemini-5h'])
+const WINDOW_LENGTH_DECIMAL = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
 const FIVE_HOUR_MINUTES = 300
 const WEEKLY_MINUTES = 10080
 const MIN_SYNC_FRESHNESS_MS = 2 * 60 * 1000
@@ -160,6 +175,45 @@ function getResetExpiryIssue(expiredCount: number, windowCount: number): string 
 function getWindowExpiry(window: RateLimitWindowSnapshot, freshUntilMs = Infinity): number {
   const resetAtMs = window.resetsAt === undefined ? NaN : Date.parse(window.resetsAt)
   return Math.min(freshUntilMs, Number.isFinite(resetAtMs) ? resetAtMs : Infinity)
+}
+
+export function getAntigravityGeminiQuota(
+  snapshot: UsageSnapshot,
+  nowMs = Date.now()
+): AntigravityGeminiQuota | undefined {
+  if (
+    snapshot.agentId !== 'antigravity' ||
+    snapshot.authMode !== 'antigravity' ||
+    snapshot.antigravityFreshUntilMs === undefined
+  )
+    return undefined
+
+  const fiveHour = getGeminiQuotaWindow(snapshot, FIVE_HOUR_MINUTES, nowMs)
+  const weekly = getGeminiQuotaWindow(snapshot, WEEKLY_MINUTES, nowMs)
+  if (!fiveHour && !weekly) return undefined
+  return { ...(fiveHour && { '5h': fiveHour }), ...(weekly && { '7d': weekly }) }
+}
+
+function getGeminiQuotaWindow(
+  snapshot: UsageSnapshot,
+  windowMinutes: number,
+  nowMs: number
+): AntigravityGeminiQuotaWindow | undefined {
+  // 仅有 Gemini 时，展示标签可以是 5h 或 7d。窗口 ID 始终包含模型组。
+  const id = getBucketId(GEMINI_GROUP_NAME, windowMinutes)
+  const window = snapshot.rateLimits.find((entry) => entry.id === id)
+  if (window?.remainingPercent === undefined) return undefined
+  const { remainingPercent } = window
+  if (!Number.isFinite(remainingPercent) || remainingPercent < 0 || remainingPercent > 100)
+    return undefined
+  const validUntilMs = getWindowExpiry(window, snapshot.antigravityFreshUntilMs)
+  if (
+    !Number.isSafeInteger(validUntilMs) ||
+    validUntilMs <= nowMs ||
+    validUntilMs > MAX_DATE_TIMESTAMP_MS
+  )
+    return undefined
+  return { remainingPercent, validUntilMs }
 }
 
 export function getNextAntigravityQuotaExpiry(snapshot: UsageSnapshot): number | undefined {
@@ -397,8 +451,8 @@ export function parseAntigravityQuotaPayload(
 
   // 排序：按模型组归类（Gemini 在前，Claude/GPT 在后），同组内 5h 在前、7d 在后，适配详情页 2×2 对齐展示
   const groupOrder = (name: string | undefined): number => {
-    if (name === 'Gemini') return 0
-    if (name === 'Claude/GPT') return 1
+    if (name === GEMINI_GROUP_NAME) return 0
+    if (name === THIRD_PARTY_GROUP_NAME) return 1
     return 2
   }
   uniqueBuckets.sort((left, right) => {
@@ -514,12 +568,17 @@ function parseBucketRecord(
       ? Math.max(0, Math.round((resolvedResetsAtMs - now.getTime()) / 1000))
       : undefined
 
-  const windowMinutes = resolveWindowMinutes(record)
+  const windowLabels = WINDOW_LABEL_FIELDS.map((field) => getString(record[field])?.toLowerCase())
+  // 周期解析有字段优先级，三方窗口归属需要检查每个标识字段。
+  const windowGroupName = windowLabels.some((label) => label?.startsWith(THIRD_PARTY_WINDOW_PREFIX))
+    ? THIRD_PARTY_GROUP_NAME
+    : groupName
+  const windowMinutes = resolveWindowMinutes(record, windowLabels.find(Boolean))
   const windowId = windowMinutes ?? `unknown:${getString(record.id) ?? resolvedResetsAtMs ?? ''}`
 
   return {
-    id: `ag:${groupName ?? 'default'}:${windowId}`,
-    groupName,
+    id: getBucketId(windowGroupName, windowId),
+    groupName: windowGroupName,
     windowMinutes,
     usedPercent: expired ? undefined : clampedUsed,
     remainingPercent: expired ? undefined : clampedRemaining,
@@ -527,6 +586,10 @@ function parseBucketRecord(
     resetsInSeconds,
     expired
   }
+}
+
+function getBucketId(groupName: string | undefined, windowId: number | string): string {
+  return `ag:${groupName ?? 'default'}:${windowId}`
 }
 
 function extractRemainingPercent(record: Record<string, unknown>): number | undefined {
@@ -552,38 +615,31 @@ function extractRemainingPercent(record: Record<string, unknown>): number | unde
   return undefined
 }
 
-function resolveWindowMinutes(record: Record<string, unknown>): number | undefined {
-  const windowMinutes = getNonNegativeNumber(record.windowMinutes ?? record.window_minutes)
-  if (windowMinutes !== undefined && windowMinutes > 0) {
-    return Math.round(windowMinutes)
+function resolveWindowMinutes(
+  record: Record<string, unknown>,
+  windowLabel: string | undefined
+): number | undefined {
+  // 已声明的数值周期优先，非法值不能用标签补成已确认周期。
+  const rawMinutes = record.windowMinutes ?? record.window_minutes
+  if (rawMinutes != null) return parseWindowLength(rawMinutes)
+  const rawSeconds = record.windowSeconds ?? record.window_seconds ?? record.limitWindowSeconds
+  if (rawSeconds != null) {
+    const seconds = parseWindowLength(rawSeconds)
+    return seconds === undefined ? undefined : seconds / 60
   }
-  const windowSeconds = getNonNegativeNumber(
-    record.windowSeconds ?? record.window_seconds ?? record.limitWindowSeconds
-  )
-  if (windowSeconds !== undefined && windowSeconds > 0) {
-    return Math.round(windowSeconds / 60)
-  }
-  const windowStr = (
-    getString(record.window) ??
-    getString(record.windowType) ??
-    getString(record.period) ??
-    getString(record.displayName) ??
-    getString(record.display_name) ??
-    getString(record.id) ??
-    ''
-  ).toLowerCase()
-  if (windowStr.includes('week') || windowStr.includes('7d') || windowStr.includes('周')) {
-    return WEEKLY_MINUTES
-  }
-  if (
-    windowStr.includes('5h') ||
-    windowStr.includes('five_hour') ||
-    windowStr.includes('session')
-  ) {
-    return FIVE_HOUR_MINUTES
-  }
+  const period = windowLabel?.startsWith(THIRD_PARTY_WINDOW_PREFIX)
+    ? windowLabel.slice(THIRD_PARTY_WINDOW_PREFIX.length)
+    : (windowLabel ?? '')
+  if (WEEKLY_WINDOW_LABELS.has(period)) return WEEKLY_MINUTES
+  if (FIVE_HOUR_WINDOW_LABELS.has(period)) return FIVE_HOUR_MINUTES
   // 重置时间只说明本轮何时结束，无法确定窗口的完整周期。
   return undefined
+}
+
+function parseWindowLength(value: unknown): number | undefined {
+  const text = getString(value)
+  const length = text && WINDOW_LENGTH_DECIMAL.test(text) ? Number(text) : value
+  return typeof length === 'number' && Number.isFinite(length) && length > 0 ? length : undefined
 }
 
 function parseResetTimestampMs(value: unknown): number | undefined {
@@ -621,17 +677,12 @@ function normalizeGroupName(raw: string | undefined): string | undefined {
 
 function inferModelFamily(raw: string | undefined): string | undefined {
   if (!raw) return undefined
-  const lower = raw.toLowerCase()
-  if (lower.includes('gemini')) return 'Gemini'
+  const lower = raw.trim().toLowerCase()
+  if (GEMINI_QUOTA_LABEL.test(lower)) return GEMINI_GROUP_NAME
+  // 混合标签保留原名，避免同周期去重时覆盖已确认的额度池。
   // Antigravity 桌面端 Claude 与 GPT 共用同一套三方模型额度池
-  if (
-    lower.includes('claude') ||
-    lower.includes('sonnet') ||
-    lower.includes('opus') ||
-    lower.includes('gpt') ||
-    lower.includes('openai')
-  ) {
-    return 'Claude/GPT'
+  if (!/\bgemini\b/.test(lower) && THIRD_PARTY_QUOTA_LABEL.test(lower)) {
+    return THIRD_PARTY_GROUP_NAME
   }
   return undefined
 }

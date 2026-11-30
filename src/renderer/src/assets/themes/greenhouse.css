@@ -757,9 +757,9 @@
   color: #93a382;
 }
 
-/* 用量汇总:五列按内容宽两端对齐(对齐参考 .usage-summary) */
+/* 用量汇总：按内容宽两端对齐。 */
 [data-theme='greenhouse'] .usage-summary {
-  grid-template-columns: repeat(5, auto);
+  --usage-summary-column-width: auto;
   justify-content: space-between;
   gap: 0;
   margin: 12px 2px 4px;

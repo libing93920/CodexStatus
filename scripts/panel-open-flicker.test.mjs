@@ -252,10 +252,10 @@ test('排行榜模式和时间窗口切换会逐行上浮并消散模糊', () =>
   assert.match(cssSource, /animation-delay:\s*var\(--team-row-delay, 0ms\)/)
 })
 
-test('额度榜仅对 Codex ChatGPT 订阅显示，Token 和花费榜共用时间窗口', () => {
+test('Codex 订阅与 Antigravity 可查看额度榜，Token 和花费榜共用时间窗口', () => {
   assert.match(
     appSource,
-    /const isQuotaTeamBoardAvailable = isCodex && snapshot\.authMode === 'chatgpt'/
+    /const isQuotaTeamBoardAvailable =\s*isAntigravity \|\| \(isCodex && snapshot\.authMode === 'chatgpt'\)/
   )
   assert.match(appSource, /teamModeCost/)
   assert.match(appSource, /peer\.costUsage\?\.\[teamUsageWindow\]/)
@@ -427,9 +427,10 @@ test('灵动岛设置不受额度监控工具切换影响', () => {
 })
 
 test('Window Keeper 只在 Codex ChatGPT 且存在 5h 窗口时显示', () => {
+  assert.match(appSource, /^const FIVE_HOUR_QUOTA_MINUTES = 5 \* 60$/m)
   assert.match(
     appSource,
-    /const hasFiveHourWindow = snapshot\.rateLimits\.some\(\s*\(windowState\) => windowState\.windowMinutes === 300\s*\)/
+    /const hasFiveHourWindow = snapshot\.rateLimits\.some\(\s*\(windowState\) => windowState\.windowMinutes === FIVE_HOUR_QUOTA_MINUTES\s*\)/
   )
   assert.match(
     appSource,

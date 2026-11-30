@@ -96,7 +96,8 @@ export function TeamRow({
   resetCreditCount,
   appVersion,
   isLatestVersion,
-  theme
+  theme,
+  variant
 }: {
   isSelf: boolean
   rank: number
@@ -108,6 +109,7 @@ export function TeamRow({
   appVersion?: string
   isLatestVersion?: boolean
   theme: ThemeId
+  variant: 'codex' | 'gemini'
 }): React.JSX.Element {
   const percent =
     remainingPercent === undefined || !Number.isFinite(remainingPercent)
@@ -117,9 +119,10 @@ export function TeamRow({
   const rankClass =
     rank === 1 ? ' is-top-1' : rank === 2 ? ' is-top-2' : rank === 3 ? ' is-top-3' : ''
   const hasBoth = shortWindow !== undefined && longWindow !== undefined
+  const isGemini = variant === 'gemini'
   return (
     <div
-      className={`team-row${isSelf ? ' is-self' : ''}${rankClass}${hasBoth ? ' team-row--dual' : ''}`}
+      className={`team-row${isSelf ? ' is-self' : ''}${rankClass}${hasBoth ? ' team-row--dual' : ''}${isGemini ? ' team-row--gemini' : ''}`}
       style={
         {
           '--metric-accent': accent,
@@ -145,11 +148,13 @@ export function TeamRow({
             label={shortWindow.label}
             percent={shortWindow.remainingPercent}
             theme={theme}
+            isGemini={isGemini}
           />
           <WindowLine
             label={longWindow.label}
             percent={longWindow.remainingPercent}
             theme={theme}
+            isGemini={isGemini}
           />
         </div>
       ) : (
@@ -163,20 +168,23 @@ export function TeamRow({
       <span className="team-row__value">
         {percent === undefined ? '--' : `${Math.round(percent)}%`}
       </span>
-      <span className="team-row__credit">
-        <TicketIcon />
-        <span>{resetCreditCount ?? 0}</span>
-      </span>
+      {isGemini ? null : (
+        <span className="team-row__credit">
+          <TicketIcon />
+          <span>{resetCreditCount ?? 0}</span>
+        </span>
+      )}
     </div>
   )
 }
 
 // 团队榜工具分段颜色:进度条不标文字,颜色区分工具,悬停浮层提示明细
+const TEAM_USAGE_AGENTS = ['codex', 'claude', 'opencode', 'antigravity'] as const
 const AGENT_SEGMENT_COLORS: Record<AgentId, string> = {
   codex: 'var(--metric-accent, rgba(151, 163, 176, 0.74))',
   claude: '#ecc05a',
   opencode: '#b585ff',
-  antigravity: '#4fc3f7'
+  antigravity: '#3083e6'
 }
 const AGENT_SEGMENT_LABELS: Record<AgentId, string> = {
   codex: 'Codex',
@@ -229,9 +237,9 @@ export function TeamUsageRow({
     rank === 1 ? ' is-top-1' : rank === 2 ? ' is-top-2' : rank === 3 ? ' is-top-3' : ''
   const segments =
     !isCost && tokensByAgent
-      ? (['codex', 'claude', 'opencode'] as const)
-          .map((id) => ({ id, tokens: tokensByAgent[id] ?? 0 }))
-          .filter((segment) => segment.tokens > 0)
+      ? TEAM_USAGE_AGENTS.map((id) => ({ id, tokens: tokensByAgent[id] ?? 0 })).filter(
+          (segment) => segment.tokens > 0
+        )
       : undefined
   const showLike = !isCost && onLike !== undefined
   return (
@@ -297,7 +305,7 @@ export function TeamUsageRow({
       </span>
       {segments && segments.length > 0 ? (
         <span className="team-row__tooltip" role="tooltip">
-          {(['codex', 'claude', 'opencode'] as const).map((id) => (
+          {TEAM_USAGE_AGENTS.map((id) => (
             <span className="team-row__tooltip-row" key={id}>
               <span
                 className="team-row__tooltip-dot"
@@ -305,7 +313,9 @@ export function TeamUsageRow({
               />
               <span className="team-row__tooltip-label">{AGENT_SEGMENT_LABELS[id]}</span>
               <span className="team-row__tooltip-value">
-                {formatCompactTokensDisplay(tokensByAgent?.[id] ?? 0, locale)}
+                {id === 'antigravity' && tokensByAgent?.antigravity === undefined
+                  ? '--'
+                  : formatCompactTokensDisplay(tokensByAgent?.[id] ?? 0, locale)}
               </span>
             </span>
           ))}
@@ -318,17 +328,24 @@ export function TeamUsageRow({
 export function WindowLine({
   label,
   percent,
-  theme
+  theme,
+  isGemini
 }: {
   label: string
   percent?: number
   theme: ThemeId
+  isGemini: boolean
 }): React.JSX.Element {
   const safePercent =
     percent === undefined || !Number.isFinite(percent)
       ? undefined
       : Math.min(100, Math.max(0, percent))
   const accent = resolveMetricColor(safePercent, 'remaining', theme)
+  const missingValue = isGemini ? '—' : '--'
+  const value =
+    safePercent === undefined
+      ? missingValue
+      : `${isGemini ? Number(safePercent.toFixed(1)) : Math.round(safePercent)}%`
   return (
     <span className="team-row__window" style={{ '--metric-accent': accent } as CSSProperties}>
       <span className="team-row__window-label">{label}</span>
@@ -338,9 +355,7 @@ export function WindowLine({
           style={{ width: safePercent === undefined ? 0 : `${safePercent}%` }}
         />
       </span>
-      <span className="team-row__window-value">
-        {safePercent === undefined ? '--' : `${Math.round(safePercent)}%`}
-      </span>
+      <span className="team-row__window-value">{value}</span>
     </span>
   )
 }

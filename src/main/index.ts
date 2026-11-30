@@ -65,6 +65,7 @@ import { collectUsageSnapshot, invalidateQuotaCaches, resolveCodexAuthPath } fro
 import {
   collectAntigravityUsageSnapshot,
   expireAntigravityQuotaSnapshot,
+  getAntigravityGeminiQuota,
   getNextAntigravityQuotaExpiry,
   resolveAntigravityQuotaFilePath
 } from './services/antigravity-quota'
@@ -73,12 +74,12 @@ import {
   getAntigravitySidecarStatus
 } from './services/antigravity-sidecar'
 import {
+  expireUsageCache,
   getCachedAgentTokenTotals,
   getCachedCostTotals,
   getCachedTokenTotals,
   getTokenUsage,
   getTokenUsageRange,
-  invalidateUsageCache,
   warmAllAgentUsageTotals
 } from './services/usage'
 import { setRateLookup } from './services/rate'
@@ -218,6 +219,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 interface QuotaRefreshOptions {
   forceCredentialCheck?: boolean
+  recheckAntigravity?: boolean
   queueIfBusy?: boolean
 }
 
@@ -239,6 +241,7 @@ let tray: Tray | null = null
 let refreshTimer: NodeJS.Timeout | undefined
 let persistTimer: NodeJS.Timeout | undefined
 let settingsUpdateQueue: Promise<void> = Promise.resolve()
+let agentSelectionRevision = 0
 let refreshPromise: Promise<void> | undefined
 let pendingRefreshOptions: QuotaRefreshOptions | undefined
 let watchedCodexAuthPath: string | undefined
@@ -757,6 +760,7 @@ if (hasSingleInstanceLock) {
     powerMonitor.on('resume', () => {
       handleActivitySystemEvent('resume')
       expireCurrentAntigravityQuota()
+      lanService.expireGeminiQuotas()
       if (!userHidCapsule) showWindow()
     })
     powerMonitor.on('unlock-screen', () => {
@@ -887,7 +891,7 @@ function registerIpcHandlers(): void {
       return currentSnapshot
     }
 
-    await refreshStatus()
+    await refreshStatus({ recheckAntigravity: true })
     return currentSnapshot
   })
 
@@ -944,6 +948,8 @@ function registerIpcHandlers(): void {
         queuePersistState()
       }
       if (agentIdChanged) {
+        agentSelectionRevision += 1
+        expireUsageCache()
         const agentId = nextSettings.agentId
         const nextSnapshot =
           agentId === 'codex' || agentId === 'antigravity'
@@ -982,9 +988,10 @@ function registerIpcHandlers(): void {
       }
 
       if (agentIdChanged) {
-        // 切换工具:清用量缓存,同步 Antigravity 文件监听并强制全量刷新
-        invalidateUsageCache()
         syncAntigravityQuotaWatcher()
+        if (previousAgentId === 'antigravity' || nextSettings.agentId === 'antigravity') {
+          lanService.broadcastSnapshot()
+        }
         void refreshStatus({ forceCredentialCheck: true })
       } else if (
         patch.island === undefined &&
@@ -1108,12 +1115,16 @@ function registerIpcHandlers(): void {
 
   // 按需拉取 1/7/30 天 token 用量统计(独立 IPC,不进快照广播)
   ipcMain.handle(CHANNELS.tokenUsage, async (_event, window: UsageWindow) => {
-    return getTokenUsage(persistedState.settings.agentId, window)
+    const usage = await getTokenUsage(persistedState.settings.agentId, window)
+    syncTeamUsageTotals()
+    return usage
   })
 
   // 自定义起止时间区间内的 token 用量统计(本地扫描,边界精确到毫秒,上限 30 天)
   ipcMain.handle(CHANNELS.tokenUsageRange, async (_event, startMs: number, endMs: number) => {
-    return getTokenUsageRange(persistedState.settings.agentId, startMs, endMs)
+    const usage = await getTokenUsageRange(persistedState.settings.agentId, startMs, endMs)
+    syncTeamUsageTotals()
+    return usage
   })
 
   // 按需拉取 1/7/30 天真实账单花费(仅 API Key 模式;不可用返回 available:false)
@@ -1506,7 +1517,7 @@ function buildCapsuleContextMenuTemplate(): MenuItemConstructorOptions[] {
       label: labels.refresh,
       enabled: canRefreshStatus(),
       click: () => {
-        void refreshStatus()
+        void refreshStatus({ recheckAntigravity: true })
       }
     },
     {
@@ -1744,12 +1755,12 @@ function syncAntigravityQuotaExpiryTimer(): void {
 
 function expireCurrentAntigravityQuota(): void {
   if (isQuitting || persistedState.settings.agentId !== 'antigravity') return
-  const snapshot = expireAntigravityQuotaSnapshot(currentSnapshot, Date.now())
-  if (snapshot === currentSnapshot) {
+  const expiry = getNextAntigravityQuotaExpiry(currentSnapshot)
+  if (expiry === undefined || expiry > Date.now()) {
     syncAntigravityQuotaExpiryTimer()
     return
   }
-  setCurrentSnapshot(snapshot)
+  setCurrentSnapshot(currentSnapshot)
   syncCapsuleWindowBounds()
   broadcastSnapshot()
   refreshTrayMenu()
@@ -1782,7 +1793,7 @@ function clearRefreshTimer(): void {
   }
 }
 
-// 团队看板:self + LAN 发现的 peer 合并;团队额度榜仅消费 Codex 订阅额度,避免混入其他工具
+// 合并本机与同组成员，分别投影 GPT 和 Gemini 额度。
 function buildTeamPeers(snapshot: UsageSnapshot): TeamPeer[] {
   const selfName =
     persistedState.settings.teamNickname && persistedState.settings.teamNickname.trim().length > 0
@@ -1802,6 +1813,7 @@ function buildTeamPeers(snapshot: UsageSnapshot): TeamPeer[] {
       : undefined,
     longWindow: long ? { label: long.label, remainingPercent: long.remainingPercent } : undefined,
     resetCreditCount: showQuota ? snapshot.resetCredit?.availableCount : undefined,
+    antigravityGeminiQuota: getSelectedGeminiQuota(snapshot),
     tokenUsage: getCachedTokenTotals(),
     costUsage: getCachedCostTotals(),
     tokenUsageByAgent: getCachedAgentTokenTotals(),
@@ -1811,12 +1823,27 @@ function buildTeamPeers(snapshot: UsageSnapshot): TeamPeer[] {
   return [selfPeer, ...lanService.getPeers()]
 }
 
+function syncTeamUsageTotals(): void {
+  const totals = getCachedAgentTokenTotals()
+  const self = currentSnapshot.teamPeers?.find((peer) => peer.isSelf)
+  if (!totals || self?.tokenUsageByAgent === totals) return
+  setCurrentSnapshot({ ...currentSnapshot, teamPeers: buildTeamPeers(currentSnapshot) })
+  broadcastSnapshot()
+  lanService.broadcastSnapshot()
+}
+
 function isCodexQuotaSnapshot(snapshot: UsageSnapshot): boolean {
   return (
     persistedState.settings.agentId === 'codex' &&
     (snapshot.agentId === undefined || snapshot.agentId === 'codex') &&
     snapshot.authMode === 'chatgpt'
   )
+}
+
+function getSelectedGeminiQuota(snapshot: UsageSnapshot): PeerSnapshot['antigravityGeminiQuota'] {
+  return persistedState.settings.agentId === 'antigravity'
+    ? getAntigravityGeminiQuota(snapshot, Date.now())
+    : undefined
 }
 
 // 取短窗口(5h):windowMinutes < 1440 且最短的
@@ -1846,7 +1873,7 @@ function getSelfRemaining(snapshot: UsageSnapshot): number | undefined {
   return long?.remainingPercent
 }
 
-// 本机派生展示数据,广播给已连 peer(绝不包含 Codex 凭据);非 Codex 订阅不广播额度窗口
+// 仅广播已选工具的派生额度和汇总。
 function getLanSnapshot(): PeerSnapshot {
   const snapshot = currentSnapshot
   const showQuota = isCodexQuotaSnapshot(snapshot)
@@ -1862,6 +1889,7 @@ function getLanSnapshot(): PeerSnapshot {
       ? { label: short.label, remainingPercent: short.remainingPercent }
       : undefined,
     longWindow: long ? { label: long.label, remainingPercent: long.remainingPercent } : undefined,
+    antigravityGeminiQuota: getSelectedGeminiQuota(snapshot),
     tokenUsage: getCachedTokenTotals(),
     costUsage: getCachedCostTotals(),
     tokenUsageByAgent: getCachedAgentTokenTotals(),
@@ -1953,7 +1981,8 @@ function broadcastAnnouncement(): void {
 async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
   if (isQuitting) return
   if (refreshPromise) {
-    if (options.forceCredentialCheck) pendingRefreshOptions = options
+    if (options.forceCredentialCheck || options.recheckAntigravity)
+      pendingRefreshOptions = { ...pendingRefreshOptions, ...options }
     else if (options.queueIfBusy) pendingRefreshOptions ??= options
     return refreshPromise
   }
@@ -1974,6 +2003,9 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
 
   refreshPromise = (async () => {
     const agentId = persistedState.settings.agentId
+    const selectionRevision = agentSelectionRevision
+    const isCurrentAgent = (): boolean =>
+      agentSelectionRevision === selectionRevision && persistedState.settings.agentId === agentId
     perfStart('refresh:collect')
     try {
       const collected =
@@ -1984,18 +2016,21 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
             : createApiModeSnapshot(agentId)
       perfEnd('refresh:collect')
       // 工具切换后只接收当前工具的采集结果。
-      if (persistedState.settings.agentId !== agentId) {
+      if (!isCurrentAgent()) {
         return
       }
-      // 预热三工具三窗口 token 与花费汇总,供本机排行榜与 LAN 广播同步读取
+      // 预热 Token 和花费汇总，供本机排行榜与局域网同步读取。
       perfStart('refresh:warm')
-      await warmAllAgentUsageTotals()
+      const usageTotals = await warmAllAgentUsageTotals({
+        recheckAntigravity: options.recheckAntigravity
+      })
       perfEnd('refresh:warm')
-      if (persistedState.settings.agentId !== agentId) {
+      if (!usageTotals || !isCurrentAgent()) {
         return
       }
       setCurrentSnapshot({
         ...collected,
+        tokenUsageUpdatedAt: new Date().toISOString(),
         teamPeers: buildTeamPeers(collected)
       })
       // 本机数据变化,广播给已连 peer
@@ -2003,7 +2038,7 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
     } catch (error) {
       perfEnd('refresh:collect')
       perfEnd('refresh:warm')
-      if (persistedState.settings.agentId !== agentId) return
+      if (!isCurrentAgent()) return
       const message = error instanceof Error ? error.message : String(error)
       setCurrentSnapshot({
         ...currentSnapshot,
@@ -2073,9 +2108,15 @@ function broadcastSnapshot(): void {
 }
 
 function setCurrentSnapshot(nextSnapshot: UsageSnapshot): void {
-  const snapshot = expireAntigravityQuotaSnapshot(nextSnapshot, Date.now())
+  const nowMs = Date.now()
+  const snapshot = expireAntigravityQuotaSnapshot(nextSnapshot, nowMs)
+  const expired = snapshot !== nextSnapshot
+  const previousGeminiQuota = expired
+    ? currentSnapshot.teamPeers?.find((peer) => peer.isSelf)?.antigravityGeminiQuota
+    : undefined
   currentSnapshot = {
     ...snapshot,
+    ...(expired && { teamPeers: buildTeamPeers(snapshot) }),
     antigravitySidecar: snapshot.agentId === 'antigravity' ? antigravitySidecarStatus : undefined,
     windowKeeper: windowKeeper?.getStatus() ?? snapshot.windowKeeper
   }
@@ -2085,6 +2126,13 @@ function setCurrentSnapshot(nextSnapshot: UsageSnapshot): void {
     isCodexSnapshot ? currentSnapshot : createApiModeSnapshot(currentSnapshot.agentId)
   )
   syncAntigravityQuotaExpiryTimer()
+  // 任何事件发现本机榜里的 Gemini 窗口到期时，同步撤下对端的旧值。
+  if (
+    !isQuitting &&
+    ((previousGeminiQuota?.['5h']?.validUntilMs ?? Infinity) <= nowMs ||
+      (previousGeminiQuota?.['7d']?.validUntilMs ?? Infinity) <= nowMs)
+  )
+    lanService.broadcastSnapshot()
 }
 
 function applyWindowKeeperStatus(status: NonNullable<UsageSnapshot['windowKeeper']>): void {

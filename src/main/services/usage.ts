@@ -15,6 +15,12 @@ import {
   OPENCODE_SCAN_WINDOW_MS,
   type UsageEvent
 } from './agents.ts'
+import {
+  listAntigravityTranscripts,
+  readAntigravityUsageSteps,
+  resolveAntigravityUsageEvents,
+  type AntigravityUsageStep
+} from './antigravity-usage.ts'
 import { computeCost, normalizeModel } from './rate.ts'
 import { mergeRetainedCodex, mergeRetainedOpenCode, readRetainedUsage } from './usage-retention.ts'
 import {
@@ -38,7 +44,7 @@ type Accum = TokenDelta & { cost: number }
 
 type DayMap = Map<string, Accum>
 
-/** 单个文件的上次解析产物:codex 存 ParsedFile(父子去重要用),claude 存独立事件 */
+/** 单个文件的上次解析产物，保留增量读取或去重所需的信息。 */
 type FileState =
   | {
       kind: 'codex'
@@ -47,9 +53,10 @@ type FileState =
       parser: SessionParserState
     }
   | { kind: 'claude'; mtimeMs: number; events: UsageEvent[] }
+  | { kind: 'antigravity'; mtimeMs: number; size: number; steps: Map<number, AntigravityUsageStep> }
 
 interface CacheEntry {
-  agentId: AgentId
+  generation: number
   fetchedAtMs: number
   days: DayMap
   events: UsageEvent[]
@@ -70,14 +77,21 @@ interface IncrementalScanResult extends ScannedData {
   files: Map<string, FileState>
 }
 
-// 每 agent 一份缓存:团队榜要扫三个工具求和,互不覆盖
+// 每工具独立缓存，团队榜汇总时互不覆盖。
 const cacheByAgent = new Map<AgentId, CacheEntry>()
 // 并发去重:同一 agent 的并发扫描复用同一 Promise,避免 3 窗口并行拉取时重复扫描
-const inflightByAgent = new Map<AgentId, Promise<ScannedData>>()
-// 最近一次算出的每窗口每工具 token 总数,供 LAN 广播(peer 排行榜分段)同步读取
-let lastAgentTotals: Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>> | undefined
-// 最近一次算出的三工具每窗口花费总额,供 LAN 广播(peer 排行榜)同步读取
-let lastCostTotals: Partial<Record<UsageWindow, number>> | undefined
+const inflightByAgent = new Map<AgentId, { generation: number; promise: Promise<ScannedData> }>()
+let usageCacheGeneration = 0
+let scanRevision = 0
+type AgentTokenTotals = Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>>
+let publishedUsage:
+  | {
+      scanRevision: number
+      day: string
+      tokens: AgentTokenTotals
+      costs: Partial<Record<UsageWindow, number>>
+    }
+  | undefined
 
 /**
  * 获取 1/7/30 天 token 用量与估算花费。
@@ -87,15 +101,17 @@ export async function getTokenUsage(
   agentId: AgentId,
   window: UsageWindow
 ): Promise<TokenUsageOverview> {
-  const { days, events } = await loadScanned(agentId)
-  const series = buildSeries(days, window)
+  const { usage, readAtMs } = await loadUsageDetail(agentId)
+  const readAt = new Date(readAtMs)
+  const today = toLocalDayKey(readAt)
+  const series = buildSeries(usage.days, window, today)
   const totals = computeTotals(series)
   return {
     available: totals.total > 0,
-    generatedAt: new Date().toISOString(),
+    generatedAt: readAt.toISOString(),
     days: series,
     totals,
-    models: aggregateModels(events, windowStartMs(window), Date.now())
+    models: aggregateModels(usage.events, windowStartMs(window, today), readAtMs)
   }
 }
 
@@ -109,9 +125,9 @@ export async function getTokenUsageRange(
   startMs: number,
   endMs: number
 ): Promise<TokenUsageOverview> {
-  const { events } = await loadScanned(agentId)
+  const { usage, readAtMs } = await loadUsageDetail(agentId)
   const acc: Accum = { input: 0, cachedInput: 0, output: 0, reasoning: 0, total: 0, cost: 0 }
-  for (const event of events) {
+  for (const event of usage.events) {
     if (event.ts >= startMs && event.ts < endMs) {
       acc.input += event.tokens.input
       acc.cachedInput += event.tokens.cachedInput
@@ -132,7 +148,7 @@ export async function getTokenUsageRange(
   }
   return {
     available: acc.total > 0,
-    generatedAt: new Date().toISOString(),
+    generatedAt: new Date(readAtMs).toISOString(),
     days: [day],
     totals: {
       input: acc.input,
@@ -142,77 +158,124 @@ export async function getTokenUsageRange(
       total: acc.total,
       cost: acc.cost
     },
-    models: aggregateModels(events, startMs, endMs)
+    models: aggregateModels(usage.events, startMs, endMs)
   }
 }
 
 /** 同步返回每窗口每工具 token 总数(团队榜分段用);从未算过则 undefined */
-export function getCachedAgentTokenTotals():
-  | Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>>
-  | undefined {
-  return lastAgentTotals
+export function getCachedAgentTokenTotals(): AgentTokenTotals | undefined {
+  return publishedUsage?.tokens
 }
 
-/** 同步返回每窗口 token 总数(三工具和);从未算过则 undefined */
+/** 同步返回每窗口各工具的 Token 合计，从未算过时返回 undefined。 */
 export function getCachedTokenTotals(): Partial<Record<UsageWindow, number>> | undefined {
-  if (!lastAgentTotals) {
+  const agentTotals = getCachedAgentTokenTotals()
+  if (!agentTotals) {
     return undefined
   }
   const totals: Partial<Record<UsageWindow, number>> = {}
-  for (const [window, agents] of Object.entries(lastAgentTotals)) {
-    totals[window as UsageWindow] =
-      (agents.codex ?? 0) + (agents.claude ?? 0) + (agents.opencode ?? 0)
+  for (const [window, agents] of Object.entries(agentTotals)) {
+    totals[window as UsageWindow] = Object.values(agents).reduce(
+      (total, tokens) => total + (tokens ?? 0),
+      0
+    )
   }
   return totals
 }
 
 /** 同步返回每窗口估算花费总额(USD);从未算过则 undefined */
 export function getCachedCostTotals(): Partial<Record<UsageWindow, number>> | undefined {
-  return lastCostTotals
+  return publishedUsage?.costs
 }
 
-/** 切换 agentId 时清缓存:避免旧工具的日桶/事件/每窗口总数串味 */
+/** 清空所有用量缓存。 */
 export function invalidateUsageCache(): void {
+  expireUsageCache()
   cacheByAgent.clear()
-  lastAgentTotals = undefined
-  lastCostTotals = undefined
+  publishedUsage = undefined
 }
 
-const ALL_AGENTS: readonly AgentId[] = ['codex', 'claude', 'opencode']
+/** 切换工具时重新检查文件，同时保留可供排行使用的最近成功结果。 */
+export function expireUsageCache(): void {
+  usageCacheGeneration += 1
+}
+
+const ALL_AGENTS: readonly AgentId[] = ['codex', 'claude', 'opencode', 'antigravity']
 const ALL_WINDOWS: readonly UsageWindow[] = ['1d', '7d', '30d']
 
-/** 预热三个工具的每窗口 token 与花费总数并缓存,供团队榜排名与分段展示 */
-export async function warmAllAgentUsageTotals(): Promise<
-  Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>>
-> {
-  const totals: Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>> = {}
+/** 缓存每工具每窗口的 Token 和已有费用汇总，供团队榜排名和分段。 */
+export async function warmAllAgentUsageTotals({
+  recheckAntigravity = false
+}: { recheckAntigravity?: boolean } = {}): Promise<AgentTokenTotals | undefined> {
+  const generation = usageCacheGeneration
+  for (const agentId of ALL_AGENTS) {
+    const recheck = recheckAntigravity && agentId === 'antigravity'
+    await loadScanned(agentId, recheck).catch(() => undefined)
+    if (generation !== usageCacheGeneration) return undefined
+  }
+  return publishUsageTotals(Date.now())
+}
+
+async function loadUsageDetail(
+  agentId: AgentId
+): Promise<{ usage: ScannedData; readAtMs: number }> {
+  const generation = usageCacheGeneration
+  const usage = await loadScanned(agentId)
+  const readAtMs = Date.now()
+  if (generation === usageCacheGeneration) publishUsageTotals(readAtMs)
+  return { usage, readAtMs }
+}
+
+function publishUsageTotals(readAtMs: number): AgentTokenTotals {
+  const day = toLocalDayKey(new Date(readAtMs))
+  const previous = publishedUsage
+  if (previous?.scanRevision === scanRevision && previous.day === day) {
+    return previous.tokens
+  }
+  const tokens: AgentTokenTotals = {}
   const costs: Partial<Record<UsageWindow, number>> = {}
   for (const agentId of ALL_AGENTS) {
-    const days = await loadDays(agentId)
+    const usage = cacheByAgent.get(agentId)
+    if (!usage) continue
     for (const window of ALL_WINDOWS) {
-      const summary = computeTotals(buildSeries(days, window))
-      const byAgent = totals[window] ?? {}
+      const summary = computeTotals(buildSeries(usage.days, window, day))
+      const byAgent = (tokens[window] ??= {})
       byAgent[agentId] = summary.total
-      totals[window] = byAgent
       costs[window] = roundCost((costs[window] ?? 0) + summary.cost)
     }
   }
-  lastAgentTotals = totals
-  lastCostTotals = costs
-  return totals
+  if (
+    previous &&
+    ALL_WINDOWS.every(
+      (window) =>
+        previous.costs[window] === costs[window] &&
+        ALL_AGENTS.every(
+          (agentId) => previous.tokens[window]?.[agentId] === tokens[window]?.[agentId]
+        )
+    )
+  ) {
+    previous.scanRevision = scanRevision
+    previous.day = day
+    return previous.tokens
+  }
+  publishedUsage = { scanRevision, day, tokens, costs }
+  return tokens
 }
 
-// 带指纹+TTL 的缓存:指纹不变(文件集合+mtime 没变)且未过期时直接复用已解析的日桶,
-// 避免每 30s 快照刷新后 UI 拉取时重复读+解析全部文件;切换 agentId 会因指纹前缀不同而自动失效
-async function loadScanned(agentId: AgentId): Promise<ScannedData> {
+// 自动刷新复用近期的聚合结果。显式重查仍可复用指纹未变的文件。
+async function loadScanned(agentId: AgentId, recheck = false): Promise<ScannedData> {
   const now = Date.now()
+  const generation = usageCacheGeneration
   const cached = cacheByAgent.get(agentId)
-  if (cached && now - cached.fetchedAtMs < CACHE_TTL_MS) {
+  if (!recheck && cached?.generation === generation && now - cached.fetchedAtMs < CACHE_TTL_MS) {
     return cached
   }
   const existing = inflightByAgent.get(agentId)
   if (existing) {
-    return existing
+    if (!recheck && existing.generation === generation) return existing.promise
+    // 切换工具或手动重查后，需要等已有扫描结束，再读取最新文件。
+    await existing.promise.catch(() => undefined)
+    return loadScanned(agentId, recheck)
   }
   const promise = (async () => {
     try {
@@ -221,30 +284,30 @@ async function loadScanned(agentId: AgentId): Promise<ScannedData> {
         cached !== undefined && now - cached.fullScannedAtMs >= FULL_RESCAN_INTERVAL_MS
       const prevFiles = forceFull ? undefined : cached?.files
       const scanned = await scanIncrementally(agentId, prevFiles)
-      cacheByAgent.set(agentId, {
-        agentId,
-        fetchedAtMs: now,
-        fullScannedAtMs: forceFull ? now : (cached?.fullScannedAtMs ?? now),
-        days: scanned.days,
-        events: scanned.events,
-        files: scanned.files
-      })
+      if (generation === usageCacheGeneration) {
+        cacheByAgent.set(agentId, {
+          ...scanned,
+          generation,
+          fetchedAtMs: now,
+          fullScannedAtMs: forceFull ? now : (cached?.fullScannedAtMs ?? now)
+        })
+        scanRevision += 1
+      }
       return { days: scanned.days, events: scanned.events }
+    } catch (error) {
+      if (!cached || cacheByAgent.get(agentId) !== cached) throw error
+      // 明细和排行都沿用最近成功的结果，下一次刷新仍需尝试读取。
+      cached.fetchedAtMs = Number.NEGATIVE_INFINITY
+      return cached
     } finally {
       inflightByAgent.delete(agentId)
     }
   })()
-  inflightByAgent.set(agentId, promise)
+  inflightByAgent.set(agentId, { generation, promise })
   return promise
 }
 
-async function loadDays(agentId: AgentId): Promise<DayMap> {
-  const data = await loadScanned(agentId)
-  return data.days
-}
-
 // —— 用量扫描:按 agentId 分派 ——
-// Codex 走增量文件扫描(见 incrementalScanCodex);Claude/OpenCode 走 provider 注册表。
 // 统一产出 UsageEvent[] 后,由 aggregateDays 归桶 + 计费。
 async function scanIncrementally(
   agentId: AgentId,
@@ -257,7 +320,7 @@ async function scanIncrementally(
     return incrementalScanClaude(prevFiles)
   }
   if (agentId === 'antigravity') {
-    return { days: new Map(), events: [], files: new Map() }
+    return incrementalScanAntigravity(prevFiles)
   }
   if (agentId !== 'opencode') throw new Error(`不支持的用量来源：${agentId}`)
   const cutoffMs = Date.now() - OPENCODE_SCAN_WINDOW_MS
@@ -266,6 +329,34 @@ async function scanIncrementally(
   const retainedEvents = retained.flatMap((source) => source.events ?? [])
   const events = mergeRetainedOpenCode(live, retainedEvents, cutoffMs)
   return { days: aggregateDays(events), events, files: new Map() }
+}
+
+async function incrementalScanAntigravity(
+  prevFiles: Map<string, FileState> | undefined
+): Promise<IncrementalScanResult> {
+  const cutoffMs = windowStartMs('30d')
+  const entries = await listAntigravityTranscripts(cutoffMs)
+  const files = new Map<string, FileState>()
+  const bySession = new Map<string, Map<number, AntigravityUsageStep>>()
+  for (const { sessionId, filePath, mtimeMs, size } of entries) {
+    const prev = prevFiles?.get(filePath)
+    const unchanged = prev?.kind === 'antigravity' && prev.mtimeMs === mtimeMs && prev.size === size
+    const steps = unchanged ? prev.steps : await readAntigravityUsageSteps(filePath, cutoffMs)
+    if (!steps) continue
+    files.set(filePath, { kind: 'antigravity', mtimeMs, size, steps })
+    const merged = bySession.get(sessionId) ?? new Map<number, AntigravityUsageStep>()
+    for (const [index, step] of steps) {
+      const isUsage = typeof step !== 'string'
+      if (isUsage && step.ts < cutoffMs) continue
+      const previous = merged.get(index)
+      // 保留首条完成记录，模型选择可补齐另一个副本的后续步骤。
+      if (previous === undefined || (typeof previous === 'string' && isUsage))
+        merged.set(index, step)
+    }
+    bySession.set(sessionId, merged)
+  }
+  const events = [...bySession.values()].flatMap(resolveAntigravityUsageEvents)
+  return { days: aggregateDays(events), events, files }
 }
 
 // Claude 增量扫描:按 mtime diff 只重扫变化/新增文件,未变化文件复用上次事件(无跨文件去重)
@@ -410,8 +501,7 @@ function aggregateModels(events: UsageEvent[], startMs: number, endMs: number): 
 }
 
 // 窗口最早自然日的本地 00:00 时间戳(与 buildSeries 的日期范围对齐)
-function windowStartMs(window: UsageWindow): number {
-  const today = toLocalDayKey(new Date())
+function windowStartMs(window: UsageWindow, today = toLocalDayKey(new Date())): number {
   const earliest = addDays(today, -(WINDOW_DAYS[window] - 1))
   const [year, month, day] = earliest.split('-').map(Number)
   return new Date(year, month - 1, day).getTime()
@@ -445,9 +535,12 @@ function threadIdFromFilename(filePath: string): string | undefined {
 }
 
 // 窗口内日期序列,升序、零填充(补全缺失日)
-function buildSeries(days: DayMap, window: UsageWindow): TokenUsageDay[] {
+function buildSeries(
+  days: DayMap,
+  window: UsageWindow,
+  today = toLocalDayKey(new Date())
+): TokenUsageDay[] {
   const length = WINDOW_DAYS[window]
-  const today = toLocalDayKey(new Date())
   const series: TokenUsageDay[] = []
   for (let offset = length - 1; offset >= 0; offset--) {
     const dateKey = addDays(today, -offset)

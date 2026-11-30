@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AgentId } from '../../shared/capsule'
+import { ignoreMissingPath } from '../tools/session-cleaner/catalog-io.ts'
 import {
   collectJsonlFiles,
   getNonNegativeNumber,
@@ -203,15 +204,11 @@ export async function scanOpenCodeEvents(
   cutoffMs = Date.now() - OPENCODE_SCAN_WINDOW_MS
 ): Promise<UsageEvent[]> {
   const dbPath = resolveOpenCodeDbPath()
-  if (!(await pathExists(dbPath))) return []
-  let database: DatabaseSync
-  try {
-    // 懒加载 node:sqlite:旧 Electron 无此内置模块时仅 OpenCode 不可用,不拖垮整 app
-    const { DatabaseSync } = await import('node:sqlite')
-    database = new DatabaseSync(dbPath, { readOnly: true })
-  } catch {
-    return []
-  }
+  if (!(await fs.stat(dbPath).catch(ignoreMissingPath))) return []
+  // 旧 Electron 缺少该模块时仅禁用 OpenCode，数据库本身的读取失败交给用量缓存处理。
+  const sqlite = await import('node:sqlite').catch(() => undefined)
+  if (!sqlite) return []
+  const database = new sqlite.DatabaseSync(dbPath, { readOnly: true })
   try {
     return readOpenCodeDatabaseEvents(database, dbPath, cutoffMs)
   } finally {

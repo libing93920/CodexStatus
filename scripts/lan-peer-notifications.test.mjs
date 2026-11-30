@@ -6,6 +6,7 @@ import test from 'node:test'
 import { WebSocket } from 'ws'
 import { LanService, hashGroup } from '../src/main/services/lan.ts'
 import { ActivityConnectionAuth } from '../src/main/services/lan-activity-auth.ts'
+import { validatePeerSnapshot } from '../src/main/services/lan-peer-snapshot.ts'
 import { setDiagDirectory } from '../src/main/services/diag-log.ts'
 
 const SCRATCH_DIRECTORY = process.env.PI_SCRATCH_DIR
@@ -14,12 +15,13 @@ setDiagDirectory(join(SCRATCH_DIRECTORY, 'lan-peer-notifications'))
 
 const SELF = '10000000-0000-4000-8000-000000000001'
 const PEER = '10000000-0000-4000-8000-000000000002'
+const VERIFIED_PEER = '10000000-0000-4000-8000-000000000003'
 const GROUP = 'peer-notification-test'
 const GROUP_HASH = hashGroup(GROUP)
 const DEEP_SNAPSHOT_DEPTH = 1_200
 
-function setup(t) {
-  const service = new LanService(() => true)
+function setup(t, geminiQuotaNowMs = () => Date.now()) {
+  const service = new LanService(() => true, geminiQuotaNowMs)
   const notifications = []
   service.options = {
     peerId: SELF,
@@ -77,7 +79,7 @@ function hello(overrides = {}) {
 }
 
 function send(fixture, message) {
-  fixture.service.handleMessage(fixture.socket, PEER, JSON.stringify(message))
+  fixture.service.handleMessage(fixture.socket, fixture.peerId ?? PEER, JSON.stringify(message))
 }
 
 function deepSnapshotMessage() {
@@ -85,18 +87,32 @@ function deepSnapshotMessage() {
   return '{"type":"snapshot","snapshot":{"nickname":"成员","tokenUsage":{"1d":' + nested + '}}}'
 }
 
-function authenticate(fixture) {
+function authenticate(fixture, { singleConnection = true, ...initial } = {}) {
   const remote = new ActivityConnectionAuth()
   const remoteSocket = {}
-  const header = { role: 'member', activityVersion: 1, activityEnabled: true }
+  const peerId = fixture.peerId ?? PEER
+  const header = {
+    peerId,
+    role: 'member',
+    activityVersion: 1,
+    activityEnabled: initial.activityEnabled ?? true,
+    ...(singleConnection && { singleConnection: true })
+  }
   send(fixture, remote.decorateHello(remoteSocket, GROUP, hello(header)))
+  assert.equal(fixture.socket.sent.at(-1).antigravityGeminiQuota, undefined)
   assert.equal(
-    remote.receiveHello(remoteSocket, GROUP, PEER, fixture.socket.sent.at(-1)),
+    remote.receiveHello(remoteSocket, GROUP, peerId, fixture.socket.sent.at(-1)),
     'verified'
   )
-  send(fixture, remote.decorateHello(remoteSocket, GROUP, hello(header)))
-  return (update) =>
+  const sendHello = (update) =>
     send(fixture, remote.decorateHello(remoteSocket, GROUP, hello({ ...header, ...update })))
+  const sentCount = fixture.socket.sent.length
+  sendHello(initial)
+  const selectionResponse =
+    fixture.socket.sent.length > sentCount && fixture.socket.sent.at(-1).selectionChallenge
+  if (selectionResponse)
+    sendHello({ ...initial, snapshot: initial.snapshot ?? snapshot(), selectionResponse })
+  return sendHello
 }
 
 test('相同快照仅更新接收时间，嵌套对象属性顺序不同不重复通知', (t) => {
@@ -295,4 +311,394 @@ test('合法零值、空昵称和部分用量映射不会被结构验证过滤',
   assert.deepEqual(received.tokenUsage, value.tokenUsage)
   assert.deepEqual(received.costUsage, value.costUsage)
   assert.deepEqual(received.tokenUsageByAgent, value.tokenUsageByAgent)
+})
+
+test('Antigravity 用量在握手和广播中保留旧版快照，新版接收后计入总量', (t) => {
+  const fixture = setup(t)
+  const legacy = {
+    ...snapshot(),
+    tokenUsage: { '1d': 5, '7d': 12 },
+    tokenUsageByAgent: { '1d': { codex: 5 }, '7d': { codex: 9, opencode: 3 } }
+  }
+  const current = {
+    ...legacy,
+    tokenUsage: { '1d': 25, '7d': 52 },
+    tokenUsageByAgent: {
+      '1d': { ...legacy.tokenUsageByAgent['1d'], antigravity: 20 },
+      '7d': { ...legacy.tokenUsageByAgent['7d'], antigravity: 40 }
+    }
+  }
+  fixture.service.options.getSnapshot = () => current
+  send(fixture, hello({ snapshot: legacy }))
+  const reply = fixture.socket.sent.at(-1)
+  assert.equal(reply.type, 'hello')
+  assert.equal(validatePeerSnapshot(reply.snapshot), true)
+  assert.deepEqual(reply.snapshot, legacy)
+  assert.deepEqual(reply.antigravityTokenUsage, { '1d': 20, '7d': 40 })
+
+  send(
+    fixture,
+    hello({ snapshot: reply.snapshot, antigravityTokenUsage: reply.antigravityTokenUsage })
+  )
+  assert.deepEqual(fixture.service.getPeers()[0].tokenUsage, current.tokenUsage)
+  assert.deepEqual(fixture.service.getPeers()[0].tokenUsageByAgent, current.tokenUsageByAgent)
+  assert.deepEqual(fixture.service.getPeers()[0].costUsage, legacy.costUsage)
+
+  fixture.service.broadcastSnapshot()
+  const broadcast = fixture.socket.sent.at(-1)
+  assert.equal(broadcast.type, 'snapshot')
+  assert.deepEqual(broadcast.snapshot, legacy)
+  assert.deepEqual(broadcast.antigravityTokenUsage, reply.antigravityTokenUsage)
+  send(fixture, { type: 'snapshot', snapshot: legacy })
+  assert.deepEqual(fixture.service.getPeers()[0].tokenUsageByAgent, legacy.tokenUsageByAgent)
+})
+
+test('无效的 Antigravity 汇总扩展不能替换当前团队排行数据', (t) => {
+  const fixture = setup(t)
+  send(fixture, hello())
+  const before = fixture.service.getPeers()
+  for (const extension of [{ '1d': -1 }, { '1d': 0.5 }, { '7d': '1' }, { '31d': 1 }, []]) {
+    send(fixture, {
+      type: 'snapshot',
+      snapshot: { nickname: '新名字' },
+      antigravityTokenUsage: extension
+    })
+    assert.deepEqual(fixture.service.getPeers(), before)
+  }
+})
+
+test('超出安全整数的 Antigravity 总量不会阻断基础快照', (t) => {
+  const fixture = setup(t)
+  fixture.service.options.getSnapshot = () => ({
+    nickname: '本机',
+    tokenUsage: { '1d': Number.MAX_SAFE_INTEGER + 2, '7d': 42 },
+    tokenUsageByAgent: {
+      '1d': { codex: 2, antigravity: Number.MAX_SAFE_INTEGER },
+      '7d': { antigravity: 42 }
+    }
+  })
+  send(fixture, hello())
+  const reply = fixture.socket.sent.at(-1)
+  assert.deepEqual(reply.snapshot.tokenUsage, { '1d': 2, '7d': 0 })
+  assert.deepEqual(reply.antigravityTokenUsage, { '7d': 42 })
+
+  const before = fixture.service.getPeers()
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: { tokenUsage: { '1d': 2 } },
+    antigravityTokenUsage: { '1d': Number.MAX_SAFE_INTEGER }
+  })
+  assert.deepEqual(fixture.service.getPeers(), before)
+})
+
+test('未验证的旧版连接只收发原 GPT 和 Token 快照，Gemini 双向隔离', (t) => {
+  const fixture = setup(t)
+  const validForMs = 120_000
+  const wireGemini = { '5h': { remainingPercent: 12, validForMs } }
+  fixture.service.options.getSnapshot = () => ({
+    ...snapshot(),
+    antigravityGeminiQuota: {
+      '5h': { remainingPercent: 12, validUntilMs: Date.now() + validForMs }
+    },
+    tokenUsage: { '1d': 22 },
+    tokenUsageByAgent: { '1d': { codex: 2, antigravity: 20 } }
+  })
+
+  send(fixture, hello({ antigravityGeminiQuota: wireGemini, antigravityTokenUsage: { '1d': 3 } }))
+  let peer = fixture.service.getPeers()[0]
+  assert.equal(peer.antigravityGeminiQuota, undefined)
+  assert.equal(peer.remainingPercent, 50)
+  assert.equal(peer.tokenUsage['1d'], 5)
+  const reply = fixture.socket.sent.at(-1)
+  const verified = { ...fixture, socket: { ...fixture.socket, sent: [] }, peerId: VERIFIED_PEER }
+  authenticate(verified)
+  fixture.service.broadcastSnapshot()
+  const broadcast = fixture.socket.sent.at(-1)
+  assert.equal(verified.socket.sent.at(-1).antigravityGeminiQuota?.['5h']?.remainingPercent, 12)
+  assert.equal(reply.type, 'hello')
+  assert.equal(broadcast.type, 'snapshot')
+  for (const packet of [reply, broadcast]) {
+    assert.equal(packet.antigravityGeminiQuota, undefined)
+    assert.equal(validatePeerSnapshot(packet.snapshot), true)
+    assert.equal(packet.snapshot.remainingPercent, 50)
+    assert.deepEqual(packet.snapshot.tokenUsageByAgent, { '1d': { codex: 2 } })
+    assert.deepEqual(packet.antigravityTokenUsage, { '1d': 20 })
+  }
+
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: { authMode: 'chatgpt', remainingPercent: 37, tokenUsage: { '1d': 8 } },
+    antigravityGeminiQuota: wireGemini
+  })
+  peer = fixture.service.getPeers()[0]
+  assert.equal(peer.antigravityGeminiQuota, undefined)
+  assert.equal(peer.remainingPercent, 37)
+  assert.equal(peer.tokenUsage['1d'], 8)
+})
+
+test('无单连接能力的已认证旧版仍交换活动、GPT 与 Token，不交换 Gemini', (t) => {
+  const fixture = setup(t)
+  const antigravityGeminiQuota = { '5h': { remainingPercent: 64, validForMs: 120_000 } }
+  fixture.service.options.getSnapshot = () => ({
+    ...snapshot(),
+    antigravityGeminiQuota: {
+      '5h': { remainingPercent: 62, validUntilMs: Date.now() + 120_000 }
+    }
+  })
+  authenticate(fixture, { singleConnection: false, antigravityGeminiQuota })
+  assert.equal(fixture.service.getPeers()[0].activitySupported, true)
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  for (const packet of fixture.socket.sent) assert.equal(packet.antigravityGeminiQuota, undefined)
+
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: { authMode: 'chatgpt', remainingPercent: 73, tokenUsage: { '1d': 8 } },
+    antigravityGeminiQuota
+  })
+  const peer = fixture.service.getPeers()[0]
+  assert.equal(peer.antigravityGeminiQuota, undefined)
+  assert.equal(peer.remainingPercent, 73)
+  assert.equal(peer.tokenUsage['1d'], 8)
+  fixture.service.broadcastSnapshot()
+  const broadcast = fixture.socket.sent.at(-1)
+  assert.equal(broadcast.antigravityGeminiQuota, undefined)
+  assert.equal(broadcast.snapshot.remainingPercent, 50)
+  assert.deepEqual(broadcast.snapshot.tokenUsage, snapshot().tokenUsage)
+})
+
+test('同一成员的旧连接迟到快照不会覆盖已验证连接与 Gemini 额度', (t) => {
+  const legacy = setup(t)
+  send(legacy, hello())
+  assert.equal(legacy.service.connections.get(PEER), legacy.socket)
+
+  const verified = { ...legacy, socket: { ...legacy.socket, sent: [] } }
+  const antigravityGeminiQuota = { '5h': { remainingPercent: 72, validForMs: 120_000 } }
+  authenticate(verified, { antigravityGeminiQuota })
+  assert.equal(legacy.service.connections.get(PEER), verified.socket)
+  const before = legacy.service.getPeers()
+  assert.equal(before[0].antigravityGeminiQuota['5h'].remainingPercent, 72)
+  const notifications = legacy.notifications.length
+
+  send(legacy, { type: 'snapshot', snapshot: { remainingPercent: 15 } })
+  assert.equal(legacy.service.connections.get(PEER), verified.socket)
+  assert.deepEqual(legacy.service.getPeers(), before)
+  assert.equal(legacy.notifications.length, notifications)
+
+  send(verified, {
+    type: 'snapshot',
+    snapshot: snapshot(),
+    antigravityGeminiQuota: { '5h': { remainingPercent: 0, validForMs: 120_000 } }
+  })
+  assert.equal(legacy.service.getPeers()[0].antigravityGeminiQuota['5h'].remainingPercent, 0)
+})
+
+test('同一成员先前已认证的重复连接不能恢复刚撤下的 Gemini 额度', (t) => {
+  const first = setup(t)
+  const second = { ...first, socket: { ...first.socket, sent: [] } }
+  const antigravityGeminiQuota = { '7d': { remainingPercent: 84, validForMs: 120_000 } }
+  authenticate(first, { antigravityGeminiQuota })
+  authenticate(second, { antigravityGeminiQuota })
+  const activeSocket = first.service.connections.get(PEER)
+  const [active, duplicate] = activeSocket === first.socket ? [first, second] : [second, first]
+  assert.equal(active.service.activityAuth.isVerified(active.socket, PEER), true)
+  assert.equal(duplicate.service.activityAuth.isVerified(duplicate.socket, PEER), true)
+  assert.equal(first.service.getPeers()[0].antigravityGeminiQuota['7d'].remainingPercent, 84)
+
+  send(active, { type: 'snapshot', snapshot: snapshot() })
+  assert.equal(first.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  const notifications = first.notifications.length
+  send(duplicate, { type: 'snapshot', snapshot: snapshot(), antigravityGeminiQuota })
+  assert.equal(first.service.connections.get(PEER), activeSocket)
+  assert.equal(first.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  assert.equal(first.notifications.length, notifications)
+})
+
+test('已验证连接可握手和广播 Gemini 额度，并保留 GPT 与 Antigravity Token', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-29T00:00:00Z') })
+  const fixture = setup(t)
+  const antigravityGeminiQuota = {
+    '5h': { remainingPercent: 0, validUntilMs: Date.now() + 60_000 },
+    '7d': { remainingPercent: 90, validUntilMs: Date.now() + 120_000 }
+  }
+  const wireGemini = {
+    '5h': { remainingPercent: 0, validForMs: 60_000 },
+    '7d': { remainingPercent: 90, validForMs: 120_000 }
+  }
+  const legacySnapshot = {
+    ...snapshot(),
+    tokenUsage: { '1d': 2 },
+    tokenUsageByAgent: { '1d': { codex: 2 } }
+  }
+  fixture.service.options.getSnapshot = () => ({
+    ...legacySnapshot,
+    antigravityGeminiQuota,
+    tokenUsage: { '1d': 22 },
+    tokenUsageByAgent: { '1d': { codex: 2, antigravity: 20 } }
+  })
+
+  const changeHello = authenticate(fixture, {
+    snapshot: legacySnapshot,
+    antigravityGeminiQuota: wireGemini,
+    activityEnabled: false
+  })
+  assert.deepEqual(fixture.service.getPeers()[0].antigravityGeminiQuota, antigravityGeminiQuota)
+  const reply = fixture.socket.sent.at(-1)
+  assert.equal(reply.type, 'hello')
+  fixture.service.broadcastSnapshot()
+  const broadcast = fixture.socket.sent.at(-1)
+  assert.equal(broadcast.type, 'snapshot')
+  for (const packet of [reply, broadcast]) {
+    assert.equal(validatePeerSnapshot(packet.snapshot), true)
+    assert.deepEqual(packet.snapshot, legacySnapshot)
+    assert.deepEqual(packet.antigravityGeminiQuota, wireGemini)
+    assert.deepEqual(packet.antigravityTokenUsage, { '1d': 20 })
+  }
+
+  send(fixture, broadcast)
+  let peer = fixture.service.getPeers()[0]
+  assert.deepEqual(peer.antigravityGeminiQuota, antigravityGeminiQuota)
+  assert.deepEqual(peer.tokenUsage, { '1d': 22 })
+  assert.equal(peer.remainingPercent, legacySnapshot.remainingPercent)
+  changeHello({ snapshot: undefined })
+  assert.deepEqual(fixture.service.getPeers()[0].antigravityGeminiQuota, antigravityGeminiQuota)
+
+  send(fixture, { type: 'snapshot', snapshot: legacySnapshot })
+  peer = fixture.service.getPeers()[0]
+  assert.equal(peer.antigravityGeminiQuota, undefined)
+  assert.deepEqual(peer.tokenUsage, legacySnapshot.tokenUsage)
+  assert.equal(peer.remainingPercent, legacySnapshot.remainingPercent)
+})
+
+test('坏 Gemini 扩展不能污染额度，也不阻断 GPT 和 Token 更新', (t) => {
+  const fixture = setup(t)
+  const validWindow = { remainingPercent: 75.4, validForMs: 120_000 }
+  const changeHello = authenticate(fixture)
+  for (const extension of [
+    [],
+    { '30d': validWindow },
+    { '5h': { ...validWindow, model: 'Claude' } },
+    { '5h': { ...validWindow, remainingPercent: -1 } },
+    { '5h': { ...validWindow, remainingPercent: 101 } },
+    { '5h': { ...validWindow, remainingPercent: 99.94 } },
+    { '5h': { ...validWindow, remainingPercent: '50' } },
+    { '5h': { ...validWindow, validForMs: 0 } },
+    { '5h': { ...validWindow, validForMs: 0.5 } },
+    { '5h': { ...validWindow, validForMs: Number.MAX_SAFE_INTEGER } },
+    { '5h': validWindow, '7d': { validForMs: validWindow.validForMs } }
+  ]) {
+    changeHello({ antigravityGeminiQuota: { '5h': validWindow } })
+    assert.equal(
+      fixture.service.getPeers()[0].antigravityGeminiQuota?.['5h']?.remainingPercent,
+      75.4
+    )
+    send(fixture, {
+      type: 'snapshot',
+      snapshot: { nickname: '其它统计仍有效', authMode: 'chatgpt', remainingPercent: 72 },
+      antigravityGeminiQuota: extension,
+      antigravityTokenUsage: { '1d': 3 }
+    })
+    const peer = fixture.service.getPeers()[0]
+    assert.equal(peer.antigravityGeminiQuota, undefined)
+    assert.equal(peer.remainingPercent, 72)
+    assert.equal(peer.nickname, '其它统计仍有效')
+    assert.deepEqual(peer.tokenUsage, { '1d': 3 })
+  }
+})
+
+test('静默连接的 Gemini 短窗和长窗各自到期，GPT 与零额度语义保持', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-29T00:00:00Z') })
+  const fixture = setup(t)
+  const antigravityGeminiQuota = {
+    '5h': { remainingPercent: 70, validUntilMs: Date.now() + 100 },
+    '7d': { remainingPercent: 0, validUntilMs: Date.now() + 200 }
+  }
+  authenticate(fixture, {
+    antigravityGeminiQuota: {
+      '5h': { remainingPercent: 70, validForMs: 100 },
+      '7d': { remainingPercent: 0, validForMs: 200 }
+    }
+  })
+  t.mock.timers.tick(99)
+  assert.equal(fixture.notifications.length, 1)
+  assert.deepEqual(fixture.service.getPeers()[0].antigravityGeminiQuota, antigravityGeminiQuota)
+
+  t.mock.timers.tick(2)
+  assert.equal(fixture.notifications.length, 2)
+  assert.deepEqual(fixture.notifications[1][0].antigravityGeminiQuota, {
+    '7d': antigravityGeminiQuota['7d']
+  })
+  assert.equal(fixture.notifications[1][0].remainingPercent, 50)
+
+  t.mock.timers.tick(100)
+  assert.equal(fixture.notifications.length, 3)
+  assert.equal(fixture.notifications[2][0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.service.getPeers()[0].remainingPercent, 50)
+})
+
+test('恢复时清除已过期的 Gemini 额度，不等待原定时器', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-29T00:00:00Z') })
+  const fixture = setup(t)
+  const validForMs = 60_000
+  const validUntilMs = Date.now() + validForMs
+  authenticate(fixture, { antigravityGeminiQuota: { '7d': { remainingPercent: 70, validForMs } } })
+  t.mock.timers.setTime(validUntilMs)
+  fixture.service.expireGeminiQuotas()
+  assert.equal(fixture.notifications.length, 2)
+  assert.equal(fixture.notifications[1][0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.service.getPeers()[0].remainingPercent, 50)
+})
+
+test('接收端时钟领先三分钟，仍按发送时剩余的两分钟接收并清理 Gemini 额度', (t) => {
+  const sentAt = Date.parse('2026-11-29T00:00:00Z')
+  const receiveAt = sentAt + 180_000
+  const validForMs = 120_000
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: sentAt })
+  const fixture = setup(t)
+  fixture.service.options.getSnapshot = () => ({
+    ...snapshot(),
+    antigravityGeminiQuota: { '5h': { remainingPercent: 0, validUntilMs: sentAt + validForMs } }
+  })
+  authenticate(fixture)
+  fixture.service.broadcastSnapshot()
+  const packet = fixture.socket.sent.at(-1)
+  assert.equal(packet.type, 'snapshot')
+  assert.deepEqual(packet.antigravityGeminiQuota, { '5h': { remainingPercent: 0, validForMs } })
+
+  t.mock.timers.setTime(receiveAt)
+  send(fixture, packet)
+  assert.deepEqual(fixture.service.getPeers()[0].antigravityGeminiQuota, {
+    '5h': { remainingPercent: 0, validUntilMs: receiveAt + validForMs }
+  })
+  t.mock.timers.tick(validForMs - 1)
+  assert.equal(fixture.notifications.at(-1)[0].antigravityGeminiQuota?.['5h']?.remainingPercent, 0)
+  t.mock.timers.tick(1)
+  assert.equal(fixture.notifications.at(-1)[0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.service.getPeers()[0].remainingPercent, 50)
+})
+
+test('墙钟前拨或回拨不改变 Gemini 有效期，休眠经过的时间会计入到期', (t) => {
+  const startingWallMs = Date.parse('2026-11-29T00:00:00Z')
+  const validForMs = 120_000
+  const wallAdjustmentMs = 3 * validForMs
+  let elapsedMs = 0
+  t.mock.timers.enable({ apis: ['Date'], now: startingWallMs })
+  const fixture = setup(t, () => startingWallMs + elapsedMs)
+  authenticate(fixture, { antigravityGeminiQuota: { '5h': { remainingPercent: 0, validForMs } } })
+
+  t.mock.timers.setTime(startingWallMs + wallAdjustmentMs)
+  fixture.service.expireGeminiQuotas()
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota?.['5h']?.remainingPercent, 0)
+  assert.equal(fixture.notifications.length, 1)
+
+  t.mock.timers.setTime(startingWallMs - wallAdjustmentMs)
+  elapsedMs = validForMs - 1
+  fixture.service.expireGeminiQuotas()
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota?.['5h']?.remainingPercent, 0)
+
+  elapsedMs = validForMs
+  fixture.service.expireGeminiQuotas()
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.notifications.length, 2)
+  assert.equal(fixture.notifications[1][0].remainingPercent, 50)
 })

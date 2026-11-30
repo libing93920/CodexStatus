@@ -222,6 +222,8 @@ export function ApiCapsuleStat({
 const MAX_RANGE_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
 
+type CustomUsageRange = { startMs: number; endMs: number }
+
 const EMPTY_USAGE_OVERVIEW: TokenUsageOverview = {
   available: false,
   generatedAt: '',
@@ -230,13 +232,15 @@ const EMPTY_USAGE_OVERVIEW: TokenUsageOverview = {
   models: []
 }
 
-// 模型用量榜:按 total 降序取 Top 5,其余合并为"其他";每行横条占比 + token + 花费
+// 模型用量榜:按 total 降序取 Top 5,其余合并为"其他";支持费用的工具显示金额
 export function ModelLeaderboard({
   models,
-  locale
+  locale,
+  showCost = true
 }: {
   models: ModelUsage[]
   locale: LocaleCode
+  showCost?: boolean
 }): React.JSX.Element {
   const copy = COPY[locale]
   const [hoveredModel, setHoveredModel] = useState<string | null>(null)
@@ -258,7 +262,8 @@ export function ModelLeaderboard({
       <div className="model-board__title">{copy.modelUsage}</div>
       {rows.map((row) => {
         const share = grandTotal > 0 ? Math.round((row.total / grandTotal) * 100) : 0
-        const metaText = `${share}% · ${formatCompactTokens(row.total, locale)} · ${formatUsd(row.cost)}`
+        const tokensText = `${share}% · ${formatCompactTokens(row.total, locale)}`
+        const metaText = showCost ? `${tokensText} · ${formatUsd(row.cost)}` : tokensText
         const nameTruncated = hoveredModel === row.model
         const metaTruncated = hoveredMetaModel === row.model
         return (
@@ -300,11 +305,13 @@ export function ModelLeaderboard({
 export function UsageCard({
   locale,
   authMode,
-  generatedAt
+  generatedAt,
+  showCost = true
 }: {
   locale: LocaleCode
   authMode: AuthMode
   generatedAt?: string
+  showCost?: boolean
 }): React.JSX.Element {
   const copy = COPY[locale]
   // 三个窗口一次性预取,切换按钮即时显示,避免每次切换重新拉取导致的闪烁
@@ -339,12 +346,12 @@ export function UsageCard({
 
   // 区间选择:customRange 为空=1/7/30 天预设,有值=自定义起止时间(毫秒)
   const [presetWindow, setPresetWindow] = useState<UsageWindow>('1d')
-  const [customRange, setCustomRange] = useState<{ startMs: number; endMs: number } | undefined>(
-    undefined
-  )
+  const [customRange, setCustomRange] = useState<CustomUsageRange>()
   const [rangeOpen, setRangeOpen] = useState(false)
-  const [rangeUsage, setRangeUsage] = useState<TokenUsageOverview | undefined>(undefined)
-  const [rangeLoading, setRangeLoading] = useState(false)
+  const [rangeResult, setRangeResult] = useState<{
+    range: CustomUsageRange
+    usage: TokenUsageOverview
+  }>()
 
   useEffect(() => {
     let cancelled = false
@@ -358,7 +365,9 @@ export function UsageCard({
         })
         .catch(() => {
           if (!cancelled) {
-            setUsageByWindow((prev) => ({ ...prev, [w]: EMPTY_USAGE_OVERVIEW }))
+            setUsageByWindow((prev) =>
+              prev[w] === undefined ? { ...prev, [w]: EMPTY_USAGE_OVERVIEW } : prev
+            )
           }
         })
     }
@@ -372,7 +381,7 @@ export function UsageCard({
     // 快照刷新或登录方式切换后，旧账单不再代表当前状态。
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSpendByWindow({})
-    if (authMode !== 'api') {
+    if (!showCost || authMode !== 'api') {
       return
     }
     let cancelled = false
@@ -391,26 +400,38 @@ export function UsageCard({
     return () => {
       cancelled = true
     }
-  }, [authMode, generatedAt])
+  }, [authMode, generatedAt, showCost])
+
+  useEffect(() => {
+    if (!customRange) return
+    let cancelled = false
+    window.codexStatus
+      .getTokenUsageRange(customRange.startMs, customRange.endMs)
+      .then((usage) => {
+        if (!cancelled) setRangeResult({ range: customRange, usage })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setRangeResult((previous) =>
+          previous?.range.startMs === customRange.startMs &&
+          previous.range.endMs === customRange.endMs
+            ? previous
+            : { range: customRange, usage: EMPTY_USAGE_OVERVIEW }
+        )
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [customRange, generatedAt])
 
   const isCustom = customRange !== undefined
   const customStartMs = customRange?.startMs
   const customEndMs = customRange?.endMs
-
-  const loadCustomRange = (startMs: number, endMs: number): void => {
-    setRangeLoading(true)
-    window.codexStatus
-      .getTokenUsageRange(startMs, endMs)
-      .then((result) => {
-        setRangeUsage(result)
-      })
-      .catch(() => {
-        setRangeUsage(EMPTY_USAGE_OVERVIEW)
-      })
-      .finally(() => {
-        setRangeLoading(false)
-      })
-  }
+  // 同一区间刷新时保留数据，切换区间时立即隐藏旧结果。
+  const rangeUsage =
+    rangeResult?.range.startMs === customStartMs && rangeResult?.range.endMs === customEndMs
+      ? rangeResult?.usage
+      : undefined
 
   const usage = usageByWindow[presetWindow]
   const isLoading = usage === undefined
@@ -422,7 +443,7 @@ export function UsageCard({
     days.reduce((max, day) => Math.max(max, day.input + day.output), 0)
   )
   // API Key 模式:真实账单可用时用账单金额替代 token 估算
-  const spend = authMode === 'api' ? spendByWindow[presetWindow] : undefined
+  const spend = showCost && authMode === 'api' ? spendByWindow[presetWindow] : undefined
   const spendMap =
     spend?.available === true ? new Map(spend.days.map((d) => [d.date, d.cost])) : undefined
   const costIsReal = spendMap !== undefined
@@ -435,6 +456,7 @@ export function UsageCard({
     rangeUsage?.available === true && rangeTotals !== undefined && rangeDay !== undefined
 
   const models = isCustom ? rangeUsage?.models : usage?.models
+  const summaryClass = showCost ? 'usage-summary' : 'usage-summary usage-summary--tokens-only'
 
   return (
     <section className={`usage-card${windowMotionActive ? ' is-window-switching' : ''}`}>
@@ -477,19 +499,18 @@ export function UsageCard({
           onCustom={(startMs, endMs) => {
             setCustomRange({ startMs, endMs })
             setRangeOpen(false)
-            loadCustomRange(startMs, endMs)
           }}
         />
       ) : null}
 
       {isCustom ? (
-        rangeLoading ? (
+        rangeUsage === undefined ? (
           <p className="usage-card__empty">{copy.refreshing}</p>
         ) : !rangeHasData ? (
           <p className="usage-card__empty">{copy.usageEmpty}</p>
         ) : (
           <>
-            <div className="usage-summary">
+            <div className={summaryClass}>
               <UsageSummaryItem
                 label={copy.usageTotal}
                 value={formatCompactTokens(rangeTotals.total, locale)}
@@ -509,15 +530,17 @@ export function UsageCard({
                 value={formatCacheHit(rangeTotals.input, rangeTotals.cachedInput)}
                 tone="cached"
               />
-              <UsageSummaryItem
-                label={copy.usageCost}
-                value={formatUsd(rangeTotals.cost)}
-                tone="cost"
-              />
+              {showCost ? (
+                <UsageSummaryItem
+                  label={copy.usageCost}
+                  value={formatUsd(rangeTotals.cost)}
+                  tone="cost"
+                />
+              ) : null}
             </div>
             <UsageBar day={rangeDay} locale={locale} />
-            {/* 自定义区间无真实账单口径,始终标注估算 */}
-            <p className="usage-card__spend-hint">{copy.usageEstimated}</p>
+            {/* 自定义区间无真实账单口径,显示的费用均为估算 */}
+            {showCost ? <p className="usage-card__spend-hint">{copy.usageEstimated}</p> : null}
           </>
         )
       ) : isLoading ? (
@@ -526,7 +549,7 @@ export function UsageCard({
         <p className="usage-card__empty">{copy.usageEmpty}</p>
       ) : (
         <>
-          <div className="usage-summary">
+          <div className={summaryClass}>
             <UsageSummaryItem
               label={copy.usageTotal}
               value={formatCompactTokens(totals.total, locale)}
@@ -546,7 +569,9 @@ export function UsageCard({
               value={formatCacheHit(totals.input, totals.cachedInput)}
               tone="cached"
             />
-            <UsageSummaryItem label={copy.usageCost} value={costValue} tone="cost" />
+            {showCost ? (
+              <UsageSummaryItem label={copy.usageCost} value={costValue} tone="cost" />
+            ) : null}
           </div>
           {days.length <= 1 && days[0] ? (
             <UsageBar day={days[0]} locale={locale} />
@@ -558,6 +583,7 @@ export function UsageCard({
                   index={hoveredIndex}
                   count={days.length}
                   locale={locale}
+                  showCost={showCost}
                   spendMap={spendMap}
                 />
               ) : null}
@@ -608,7 +634,9 @@ export function UsageCard({
           {costIsReal ? <p className="usage-card__spend-hint">{copy.spendReal}</p> : null}
         </>
       )}
-      {models && models.length > 0 ? <ModelLeaderboard models={models} locale={locale} /> : null}
+      {models && models.length > 0 ? (
+        <ModelLeaderboard models={models} locale={locale} showCost={showCost} />
+      ) : null}
     </section>
   )
 }
@@ -718,19 +746,19 @@ export function UsageTooltip({
   index,
   count,
   locale,
+  showCost = true,
   spendMap
 }: {
   day: TokenUsageDay
   index: number
   count: number
   locale: LocaleCode
+  showCost?: boolean
   spendMap?: Map<string, number>
 }): React.JSX.Element {
   const copy = COPY[locale]
   // 浮层居中于当前柱,靠边时向内收避免溢出卡片
   const left = Math.max(15, Math.min(85, ((index + 0.5) / count) * 100))
-  const realCost = spendMap?.get(day.date)
-  const costText = realCost !== undefined ? formatUsd(realCost) : formatUsd(day.cost)
   return (
     <div className="usage-tooltip" style={{ left: `${left}%` }}>
       <div className="usage-tooltip__date">{day.date}</div>
@@ -758,10 +786,12 @@ export function UsageTooltip({
         <span>{copy.usageReasoning}</span>
         <span>{formatCompactTokens(day.reasoning, locale)}</span>
       </div>
-      <div className="usage-tooltip__row usage-tooltip__cost">
-        <span>{copy.usageCost}</span>
-        <span>{costText}</span>
-      </div>
+      {showCost ? (
+        <div className="usage-tooltip__row usage-tooltip__cost">
+          <span>{copy.usageCost}</span>
+          <span>{formatUsd(spendMap?.get(day.date) ?? day.cost)}</span>
+        </div>
+      ) : null}
     </div>
   )
 }

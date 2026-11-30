@@ -2,6 +2,7 @@ import { opendir, readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import JSON5 from 'json5'
+import { ignoreMissingPath } from './catalog-io.ts'
 import { readPathOverrides } from './catalog-settings.ts'
 import type { CleanerSourceKind } from '../../../shared/session-cleaner.ts'
 
@@ -332,12 +333,16 @@ function resolveKimiDirectory(context: PathContext): string {
   return path.resolve(configured ?? path.join(context.home, '.kimi-code'))
 }
 
-async function resolveAgySessionRoots(context: PathContext): Promise<string[]> {
+export async function resolveAgySessionRoots(
+  options: CatalogPathOptions & { throwOnReadError?: boolean } = {}
+): Promise<string[]> {
+  const context = createContext(options)
+  const { throwOnReadError = false } = options
   const roots = [
     path.join(context.home, '.gemini', 'antigravity-cli', 'brain'),
     path.join(context.home, '.gemini', 'antigravity', 'brain')
   ]
-  const configRoot = await resolveAgyConfigRoot(context)
+  const configRoot = await resolveAgyConfigRoot(context, throwOnReadError)
   const profilesRoot = path.join(configRoot, 'agy')
   try {
     const entries = await readdir(profilesRoot, { withFileTypes: true })
@@ -346,13 +351,16 @@ async function resolveAgySessionRoots(context: PathContext): Promise<string[]> {
     ))
       if (entry.isDirectory())
         roots.push(path.join(profilesRoot, entry.name, 'antigravity-cli', 'brain'))
-  } catch {
-    // CC Switch treats a missing profile root as an empty profile list.
+  } catch (error) {
+    if (throwOnReadError) ignoreMissingPath(error)
   }
   return roots.map((root) => path.resolve(root))
 }
 
-async function resolveAgyConfigRoot(context: PathContext): Promise<string> {
+async function resolveAgyConfigRoot(
+  context: PathContext,
+  throwOnReadError: boolean
+): Promise<string> {
   const appData = resolveAppDataDirectory(context)
   const storePath = path.join(appData, CC_SWITCH_BUNDLE_ID, 'app_paths.json')
   try {
@@ -363,26 +371,27 @@ async function resolveAgyConfigRoot(context: PathContext): Promise<string> {
       await stat(root)
       return root
     }
-  } catch {
-    // A missing, unreadable, or invalid store leaves CC Switch on its default path.
+  } catch (error) {
+    if (throwOnReadError && !(error instanceof SyntaxError)) ignoreMissingPath(error)
   }
   const defaultRoot = path.join(context.home, '.cc-switch')
   if (context.platform === 'win32' && !nonempty(context.env.CC_SWITCH_TEST_HOME)) {
     const oldHome = nonempty(context.env.HOME)
     const defaultDatabase = path.join(defaultRoot, 'cc-switch.db')
-    if (oldHome && !(await exists(defaultDatabase))) {
+    if (oldHome && !(await exists(defaultDatabase, throwOnReadError))) {
       const legacyRoot = path.resolve(oldHome, '.cc-switch')
-      if (await exists(path.join(legacyRoot, 'cc-switch.db'))) return legacyRoot
+      if (await exists(path.join(legacyRoot, 'cc-switch.db'), throwOnReadError)) return legacyRoot
     }
   }
   return defaultRoot
 }
 
-async function exists(target: string): Promise<boolean> {
+async function exists(target: string, throwOnReadError: boolean): Promise<boolean> {
   try {
     await stat(target)
     return true
-  } catch {
+  } catch (error) {
+    if (throwOnReadError) ignoreMissingPath(error)
     return false
   }
 }

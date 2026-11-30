@@ -17,6 +17,7 @@ import {
 import {
   collectAntigravityUsageSnapshot,
   decodeQuotaBuffer,
+  getAntigravityGeminiQuota,
   parseAntigravityQuotaPayload,
   resolveAntigravityQuotaFilePath
 } from '../src/main/services/antigravity-quota.ts'
@@ -26,7 +27,6 @@ import {
   installAntigravitySidecar,
   resolveBundledSidecarSourceDir
 } from '../src/main/services/antigravity-sidecar.ts'
-import { getTokenUsage, invalidateUsageCache } from '../src/main/services/usage.ts'
 
 const SCRATCH_DIRECTORY = process.env.PI_SCRATCH_DIR
 assert.ok(SCRATCH_DIRECTORY, '请通过 scripts/run-with-test-scratch.mjs 运行测试')
@@ -110,6 +110,11 @@ test('Sidecar bridge.mjs 解析地址、回退 GetUserStatus 并原子写入 quo
   assert.equal(snapshot.rateLimits[0].label, 'Gemini')
   assert.equal(snapshot.rateLimits[0].windowMinutes, undefined)
   assert.equal(snapshot.rateLimits[0].remainingPercent, 72)
+  assert.equal(snapshot.rateLimits[0].resetsAt, '2026-11-29T14:00:00.000Z')
+  assert.equal(
+    getAntigravityGeminiQuota(snapshot, Date.parse('2026-11-29T10:01:00.000Z')),
+    undefined
+  )
   assert.equal(snapshot.rateLimits[1].label, 'Claude/GPT')
   assert.equal(snapshot.rateLimits[1].windowMinutes, undefined)
   assert.equal(snapshot.rateLimits[1].remainingPercent, 18)
@@ -692,6 +697,214 @@ test('刚同步的数据也会隐藏已过重置时间的额度', () => {
   assert.equal(expired.rateLimits[0].remainingPercent, undefined)
 })
 
+test('团队额度仅提取有明确周期的 Gemini，按原始重置与同步截止时间失效', () => {
+  const now = new Date('2026-11-29T10:00:00.000Z')
+  const resetAtMs = now.getTime() + 60_000
+  const freshUntilMs = now.getTime() + 120_000
+  const gemini = {
+    displayName: 'Gemini Models',
+    buckets: [
+      { window: '5h', remainingFraction: 0, resetTime: new Date(resetAtMs).toISOString() },
+      { window: 'weekly', remainingFraction: 0.2 },
+      { window: '1d', remainingFraction: 0.5, windowMinutes: 1440 },
+      { remainingFraction: 0.4, resetTime: new Date(resetAtMs).toISOString() }
+    ]
+  }
+  const thirdParty = {
+    displayName: 'Claude and GPT models',
+    buckets: [{ window: 'weekly', remainingFraction: 0.95 }]
+  }
+  const [geminiOnly, both, thirdPartyOnly] = [[gemini], [gemini, thirdParty], [thirdParty]].map(
+    (groups) => ({
+      agentId: 'antigravity',
+      authMode: 'antigravity',
+      antigravityFreshUntilMs: freshUntilMs,
+      rateLimits: parseAntigravityQuotaPayload({ groups }, { now }).rateLimits
+    })
+  )
+  const expected = {
+    '5h': { remainingPercent: 0, validUntilMs: resetAtMs },
+    '7d': { remainingPercent: 20, validUntilMs: freshUntilMs }
+  }
+  assert.equal(geminiOnly.rateLimits[0].label, '5h')
+  assert.deepEqual(getAntigravityGeminiQuota(geminiOnly, now.getTime()), expected)
+  assert.deepEqual(getAntigravityGeminiQuota(both, now.getTime()), expected)
+  assert.deepEqual(getAntigravityGeminiQuota(both, resetAtMs), { '7d': expected['7d'] })
+  assert.equal(getAntigravityGeminiQuota(both, freshUntilMs), undefined)
+  assert.equal(getAntigravityGeminiQuota(thirdPartyOnly, now.getTime()), undefined)
+  const modelStatus = parseAntigravityQuotaPayload(
+    { clientModelConfigs: [{ label: 'Gemini', quotaInfo: { remainingFraction: 0.9 } }] },
+    { now }
+  )
+  assert.equal(
+    getAntigravityGeminiQuota({ ...both, rateLimits: modelStatus.rateLimits }, now.getTime()),
+    undefined
+  )
+  for (const source of [
+    {
+      clientModelConfigs: [
+        { label: 'Gemini 3 Pro', quotaInfo: { period: '7d', remainingFraction: 0.2 } }
+      ]
+    },
+    { quotaBuckets: [{ modelFamily: 'Gemini', period: '7d', remainingFraction: 0.2 }] }
+  ]) {
+    const { rateLimits } = parseAntigravityQuotaPayload(source, { now })
+    assert.deepEqual(getAntigravityGeminiQuota({ ...both, rateLimits }, now.getTime()), {
+      '7d': expected['7d']
+    })
+  }
+})
+
+test('混合组和非 Gemini 组不覆盖 Gemini 与三方同周期额度', () => {
+  const now = new Date('2026-11-29T10:00:00.000Z')
+  const freshUntilMs = now.getTime() + 120_000
+  const gemini = {
+    displayName: 'Gemini Models',
+    buckets: [{ window: 'weekly', remainingFraction: 0.4 }]
+  }
+  const thirdParty = {
+    displayName: 'Claude and GPT models',
+    buckets: [{ window: 'weekly', remainingFraction: 0.6 }]
+  }
+
+  for (const displayName of [
+    'Non-Gemini models (Claude/GPT)',
+    'Gemini / Claude / GPT models',
+    'Gemini 3 Pro and other models'
+  ]) {
+    const mixed = { displayName, buckets: [{ window: 'weekly', remainingFraction: 0.1 }] }
+    const [isolated, combined] = [[mixed], [mixed, gemini, thirdParty]].map((groups) => ({
+      agentId: 'antigravity',
+      authMode: 'antigravity',
+      antigravityFreshUntilMs: freshUntilMs,
+      rateLimits: parseAntigravityQuotaPayload({ groups }, { now }).rateLimits
+    }))
+    assert.equal(getAntigravityGeminiQuota(isolated, now.getTime()), undefined, displayName)
+    assert.deepEqual(getAntigravityGeminiQuota(combined, now.getTime()), {
+      '7d': { remainingPercent: 40, validUntilMs: freshUntilMs }
+    })
+    assert.deepEqual(
+      combined.rateLimits
+        .slice(0, 2)
+        .map(({ label, remainingPercent }) => [label, remainingPercent]),
+      [
+        ['Gemini 7d', 40],
+        ['Claude/GPT 7d', 60]
+      ]
+    )
+  }
+})
+
+test('三方周期标识优先于 Gemini 父组，并与数值和文本周期字段并存', () => {
+  const now = new Date('2026-11-29T10:00:00.000Z')
+  const freshUntilMs = now.getTime() + 120_000
+  const gemini = [
+    { window: '5h', remainingFraction: 0.5 },
+    { window: 'weekly', remainingFraction: 0.4 }
+  ]
+  const thirdParty = [
+    { window: '3p-5h', remainingFraction: 0.2 },
+    { window: '3p-weekly', remainingFraction: 0.1 },
+    { window: '3p-7d', remainingFraction: 0.05 },
+    { window: '5h', windowType: '3p-5h', remainingFraction: 0.2 },
+    { window: 'weekly', id: '3p-weekly', remainingFraction: 0.1 },
+    { windowMinutes: 300, displayName: '3p-5h', remainingFraction: 0.2 },
+    { windowMinutes: 10080, display_name: '3p-weekly', remainingFraction: 0.1 },
+    { windowSeconds: 604800, period: '3p-weekly', remainingFraction: 0.1 }
+  ]
+  const [thirdPartyOnly, mixed] = [thirdParty, [...thirdParty, ...gemini]].map((buckets) => ({
+    agentId: 'antigravity',
+    authMode: 'antigravity',
+    antigravityFreshUntilMs: freshUntilMs,
+    rateLimits: parseAntigravityQuotaPayload(
+      { groups: [{ label: 'Gemini Models', buckets }] },
+      { now }
+    ).rateLimits
+  }))
+  assert.equal(getAntigravityGeminiQuota(thirdPartyOnly, now.getTime()), undefined)
+  assert.deepEqual(getAntigravityGeminiQuota(mixed, now.getTime()), {
+    '5h': { remainingPercent: 50, validUntilMs: freshUntilMs },
+    '7d': { remainingPercent: 40, validUntilMs: freshUntilMs }
+  })
+  assert.deepEqual(
+    mixed.rateLimits.map(({ label, remainingPercent }) => [label, remainingPercent]),
+    [
+      ['Gemini 5h', 50],
+      ['Gemini 7d', 40],
+      ['Claude/GPT 5h', 20],
+      ['Claude/GPT 7d', 5]
+    ]
+  )
+})
+
+test('其他周期的文本不会因包含 5h 或周额度别名而入榜', () => {
+  const now = new Date('2026-11-29T10:00:00.000Z')
+  const freshUntilMs = now.getTime() + 120_000
+  const gemini = [
+    { id: 'gemini-5h', remainingFraction: 0.5 },
+    { id: 'gemini-weekly', remainingFraction: 0.4 }
+  ]
+
+  for (const window of ['15h', '17d', 'biweekly']) {
+    const otherWindow = { window, remainingFraction: 0.1 }
+    const [unknown, combined] = [[otherWindow], [otherWindow, ...gemini]].map((buckets) => ({
+      agentId: 'antigravity',
+      authMode: 'antigravity',
+      antigravityFreshUntilMs: freshUntilMs,
+      rateLimits: parseAntigravityQuotaPayload(
+        { groups: [{ label: 'Gemini Models', buckets }] },
+        { now }
+      ).rateLimits
+    }))
+    assert.equal(unknown.rateLimits[0].windowMinutes, undefined, window)
+    assert.equal(getAntigravityGeminiQuota(unknown, now.getTime()), undefined, window)
+    assert.deepEqual(getAntigravityGeminiQuota(combined, now.getTime()), {
+      '5h': { remainingPercent: 50, validUntilMs: freshUntilMs },
+      '7d': { remainingPercent: 40, validUntilMs: freshUntilMs }
+    })
+  }
+})
+
+test('数值周期须完整可解析且与团队榜周期精确相同', () => {
+  const now = new Date('2026-11-29T10:00:00.000Z')
+  const freshUntilMs = now.getTime() + 120_000
+  const fixtures = [
+    [{ windowSeconds: 17999, window: '5h' }, 17999 / 60, undefined],
+    [{ windowMinutes: 10080.45, period: '7d' }, 10080.45, undefined],
+    [{ windowMinutes: '300junk', windowSeconds: 18000, window: '5h' }, undefined, undefined],
+    [{ windowSeconds: '18000s', period: '5h' }, undefined, undefined],
+    [{ windowMinutes: 300 }, 300, '5h'],
+    [{ window_minutes: ' 300.0 ' }, 300, '5h'],
+    [{ windowSeconds: 18000 }, 300, '5h'],
+    [{ limitWindowSeconds: '604800' }, 10080, '7d'],
+    [{ windowMinutes: null, window_seconds: '+1.8e4' }, 300, '5h'],
+    [{ windowMinutes: null, window: 'weekly' }, 10080, '7d']
+  ]
+  for (const [period, expectedMinutes, rankedPeriod] of fixtures) {
+    const parsed = parseAntigravityQuotaPayload(
+      { buckets: [{ modelFamily: 'Gemini', remainingFraction: 0.5, ...period }] },
+      { now }
+    )
+    const quota = getAntigravityGeminiQuota(
+      {
+        agentId: 'antigravity',
+        authMode: 'antigravity',
+        antigravityFreshUntilMs: freshUntilMs,
+        rateLimits: parsed.rateLimits
+      },
+      now.getTime()
+    )
+    assert.equal(parsed.rateLimits[0].windowMinutes, expectedMinutes, JSON.stringify(period))
+    assert.deepEqual(
+      quota,
+      rankedPeriod
+        ? { [rankedPeriod]: { remainingPercent: 50, validUntilMs: freshUntilMs } }
+        : undefined,
+      JSON.stringify(period)
+    )
+  }
+})
+
 test('额度没有周期字段时保留其重置时间，同组独立窗口不被合并', () => {
   const payload = {
     groups: [
@@ -736,12 +949,4 @@ test('bridge.mjs 检测自身脚本变更以触发自动热重启', async () => 
 
   await fs.writeFile(scriptPath, 'console.log("v2-updated")\n', 'utf8')
   assert.equal(await hasScriptChanged(scriptPath, initial), true)
-})
-
-test('getTokenUsage 对 antigravity 安全返回空用量总览', async (t) => {
-  invalidateUsageCache()
-  t.after(() => invalidateUsageCache())
-  const overview = await getTokenUsage('antigravity', '1d')
-  assert.equal(overview.available, false)
-  assert.equal(overview.totals.total, 0)
 })

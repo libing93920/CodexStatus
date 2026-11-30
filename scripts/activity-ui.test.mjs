@@ -16,6 +16,8 @@ const errors = []
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const HIDDEN_POLL_WAIT_MS = 30_100
 const RESTORED_POLL_WAIT_MS = 10_300
+const NARROW_TEAM_WIDTH = 360
+const GEMINI_LONG_NICKNAME = '测试同事 Gemini contributor with a nickname long enough to truncate'
 let window
 const watchdog = setTimeout(() => {
   console.error('Activity UI watchdog timeout')
@@ -68,6 +70,192 @@ async function clickSelector(selector) {
 async function mount(view) {
   await evaluate('activityFixture.mount(' + JSON.stringify(view) + ')')
   await delay(120)
+}
+
+function makeGeminiPeers(validUntilMs) {
+  const windowQuota = (remainingPercent) => ({ remainingPercent, validUntilMs })
+  const gemini = (short, long) => ({
+    '5h': short === undefined ? undefined : windowQuota(short),
+    '7d': long === undefined ? undefined : windowQuota(long)
+  })
+  return [
+    { id: 'z', nickname: 'Tie Z', antigravityGeminiQuota: gemini(70, 50) },
+    { id: 'missing-long', nickname: 'Only 5h', antigravityGeminiQuota: gemini(100) },
+    { id: 'second-zero', nickname: 'Zero 5h', antigravityGeminiQuota: gemini(0, 50.4) },
+    {
+      id: 'first',
+      nickname: GEMINI_LONG_NICKNAME,
+      resetCreditCount: 7,
+      antigravityGeminiQuota: gemini(0.4, 50.4)
+    },
+    { id: 'lower-weekly', nickname: 'Lower 7d', antigravityGeminiQuota: gemini(99.9, 50.1) },
+    { id: 'a', nickname: 'Tie A', antigravityGeminiQuota: gemini(70, 50) },
+    { id: 'last-zero', nickname: 'Zero 7d', antigravityGeminiQuota: gemini(undefined, 0) },
+    {
+      id: 'gpt-only',
+      nickname: 'GPT only',
+      authMode: 'chatgpt',
+      remainingPercent: 98,
+      shortWindow: { label: '5h', remainingPercent: 98.4 },
+      longWindow: { label: '7d', remainingPercent: 98.6 },
+      resetCreditCount: 3,
+      tokenUsage: { '1d': 1200 },
+      costUsage: { '1d': 0.42 }
+    }
+  ].map((peer) => ({ authMode: 'api', isSelf: false, ...peer }))
+}
+
+async function verifyGeminiLeaderboard(themes) {
+  const validUntilMs = await evaluate('Date.now() + 60 * 60 * 1000')
+  const peers = makeGeminiPeers(validUntilMs)
+  const initialSettings = await evaluate('activityFixture.settings()')
+  const initialSize = window.getContentSize()
+  await evaluate(`(() => {
+    activityFixture.originalBootstrap = window.codexStatus.bootstrap
+    activityFixture.teamQuotaPeers = ${JSON.stringify(peers)}
+    window.codexStatus.bootstrap = async () => {
+      const payload = await activityFixture.originalBootstrap()
+      const { agentId } = payload.settings
+      return { ...payload, snapshot: { ...payload.snapshot, agentId,
+        authMode: agentId === 'codex' ? 'chatgpt' : 'none', teamPeers: activityFixture.teamQuotaPeers } }
+    }
+    activityFixture.setSettings({ agentId: 'antigravity' })
+  })()`)
+
+  try {
+    window.setContentSize(NARROW_TEAM_WIDTH, initialSize[1])
+    await mount('app-remount')
+    await clickText('Token消耗')
+    await verifyRankingMode('Token 消耗排行榜', '.team-row--token', '1200')
+    await clickText('花费')
+    await verifyRankingMode('花费排行榜', '.team-row--cost', '$0.42')
+    await clickText('额度')
+    await verifyGeminiThemes(themes)
+    await verifyLegacyQuotaAndEmptyGemini()
+  } finally {
+    window.setContentSize(...initialSize)
+    await evaluate(`(() => {
+      window.codexStatus.bootstrap = activityFixture.originalBootstrap
+      delete activityFixture.originalBootstrap
+      delete activityFixture.teamQuotaPeers
+      activityFixture.setSettings(${JSON.stringify(initialSettings)})
+    })()`)
+  }
+  console.log(
+    'PASS Gemini leaderboard: decimal ranking, missing and zero quotas, legacy modes, 10 themes at 360px in Chinese and English'
+  )
+}
+
+async function waitForTeamTitle(title) {
+  await waitFor(
+    "document.querySelector('.panel__header--team .panel__title')?.textContent.trim() === " +
+      JSON.stringify(title)
+  )
+}
+
+async function verifyRankingMode(title, rowSelector, value) {
+  await waitForTeamTitle(title)
+  const rowValue = await evaluate(`(() => {
+    const rows = Array.from(document.querySelectorAll(${JSON.stringify(rowSelector)}))
+    const row = rows.find(item => item.querySelector('.team-row__name-text')?.textContent.trim() === 'GPT only')
+    return row?.querySelector('.team-row__value').textContent.trim()
+  })()`)
+  assert.equal(rowValue, value)
+}
+
+async function verifyGeminiThemes(themes) {
+  const expectations = [
+    [GEMINI_LONG_NICKNAME, { '5h': '0.4%', '7d': '50.4%' }],
+    ['Zero 5h', { '5h': '0%', '7d': '50.4%' }],
+    ['Lower 7d', { '5h': '99.9%', '7d': '50.1%' }],
+    ['Tie A', { '5h': '70%', '7d': '50%' }],
+    ['Tie Z', { '5h': '70%', '7d': '50%' }],
+    ['Zero 7d', { '5h': '—', '7d': '0%' }],
+    ['Only 5h', { '5h': '100%', '7d': '—' }]
+  ]
+  for (const [locale, title] of [
+    ['zh-CN', 'Gemini 额度排行榜'],
+    ['en-US', 'Gemini quota leaderboard']
+  ]) {
+    for (const theme of themes) {
+      const context = `${theme}/${locale}/${NARROW_TEAM_WIDTH}`
+      await evaluate(`activityFixture.setSettings(${JSON.stringify({ theme, locale })})`)
+      await waitFor(
+        `document.querySelector('.app-shell--panel')?.dataset.theme === ${JSON.stringify(theme)}`
+      )
+      await waitForTeamTitle(title)
+      await waitFor("document.querySelector('.panel__body--team:not(.is-team-switching)')")
+      const board = await readGeminiBoard()
+      assert.deepEqual(board.rows, expectations, context)
+      assert.equal(board.resetCards, 0, context)
+      assert.deepEqual(board.overflow, [], context + ': quota leaderboard must fit the panel')
+      assert.equal(board.truncated, true, context + ': long nickname is ellipsized')
+    }
+  }
+}
+
+async function readGeminiBoard() {
+  return evaluate(`(() => {
+    const panel = document.querySelector('.panel__content')
+    const board = document.querySelector('.team-board')
+    const rows = Array.from(board.querySelectorAll('.team-row'))
+    const bounds = element => element.getBoundingClientRect()
+    const firstName = rows[0]?.querySelector('.team-row__name-text')
+    const overflow = []
+    if (panel.scrollWidth > panel.clientWidth + 1) {
+      overflow.push({ panel: [panel.clientWidth, panel.scrollWidth] })
+      for (const element of panel.querySelectorAll('*')) {
+        const extraWidth = bounds(element).right - bounds(panel).right
+        const extraScroll = element.scrollWidth - element.clientWidth
+        const style = getComputedStyle(element)
+        if (extraWidth > 1 || (extraScroll > 1 && style.overflowX === 'visible')) {
+          overflow.push({ element: element.className || element.tagName, extraWidth, extraScroll })
+        }
+      }
+    }
+    for (const row of rows) {
+      const name = bounds(row.querySelector('.team-row__name'))
+      const quotas = bounds(row.querySelector('.team-row__windows'))
+      const valueOverflows = Array.from(row.querySelectorAll('.team-row__window-value'))
+        .some(value => value.scrollWidth > value.clientWidth + 1)
+      if (valueOverflows || name.right > quotas.left + 1 || quotas.right > bounds(row).right + 1) {
+        overflow.push({ row: row.querySelector('.team-row__name-text').textContent.trim() })
+      }
+    }
+    return {
+      rows: rows.map(row => [row.querySelector('.team-row__name-text').textContent.trim(),
+        Object.fromEntries(Array.from(row.querySelectorAll('.team-row__window')).map(line => [
+          line.querySelector('.team-row__window-label').textContent.trim(),
+          line.querySelector('.team-row__window-value').textContent.trim()
+        ]))]),
+      resetCards: board.querySelectorAll('.team-row__credit').length,
+      overflow,
+      truncated: firstName?.scrollWidth > firstName?.clientWidth &&
+        getComputedStyle(firstName).textOverflow === 'ellipsis'
+    }
+  })()`)
+}
+
+async function verifyLegacyQuotaAndEmptyGemini() {
+  await evaluate("activityFixture.setSettings({ agentId: 'codex' })")
+  await mount('app-remount')
+  await clickText('Quota')
+  await waitForTeamTitle('Quota leaderboard')
+  const gpt = await evaluate(`Array.from(document.querySelectorAll('.team-board .team-row'), row =>
+    [row.querySelector('.team-row__name-text').textContent.trim(),
+      ...Array.from(row.querySelectorAll('.team-row__window-value, .team-row__credit'))
+        .map(element => element.textContent.trim())])`)
+  assert.deepEqual(gpt, [['GPT only', '98%', '99%', '3']])
+
+  await evaluate(`(() => {
+    activityFixture.teamQuotaPeers = activityFixture.teamQuotaPeers.filter(peer => !peer.antigravityGeminiQuota)
+    activityFixture.setSettings({ agentId: 'antigravity' })
+  })()`)
+  await mount('app-remount')
+  await clickText('Quota')
+  await waitForTeamTitle('Gemini quota leaderboard')
+  assert.equal(await evaluate("document.querySelector('.team-board .team-row') === null"), true)
+  assert.match(await evaluate("document.querySelector('.team-empty')?.textContent"), /Gemini/)
 }
 
 async function verifyActivityWeek() {
@@ -1131,6 +1319,9 @@ async function run() {
   await window.loadURL(pathToFileURL(htmlFile).href)
   window.setOpacity(0)
   window.showInactive()
+  const themes = await evaluate('activityFixture.themes')
+  assert.equal(themes.length, 10)
+  await verifyGeminiLeaderboard(themes)
   await mount('app')
   await waitFor(
     "Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '管理')"
@@ -1151,8 +1342,6 @@ async function run() {
   await verifyWeekendAndAdjustedWorkday()
   await verifyWeekPolling()
   await verifyCrossYearMapping()
-  const themes = await evaluate('activityFixture.themes')
-  assert.equal(themes.length, 10)
   await verifyThemeConsistency(themes)
   await verifyVisibilityPolling()
   assert.deepEqual(errors, [])

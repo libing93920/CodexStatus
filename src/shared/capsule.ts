@@ -91,6 +91,8 @@ export interface UsageSnapshot {
   /** 认证/数据源模式:chatgpt=Codex 订阅,antigravity=Antigravity Sidecar 插件,api=API Key,none=凭据异常 */
   authMode: AuthMode
   generatedAt?: string
+  /** 本地 Token 汇总更新时间，独立于额度数据的采集时间。 */
+  tokenUsageUpdatedAt?: string
   rateLimits: RateLimitWindowSnapshot[]
   rateLimitSource: RateLimitSource
   sourceHost: string
@@ -126,7 +128,14 @@ export interface WindowKeeperPersistedState {
   verified?: boolean
 }
 
-/** 团队成员一行:排行榜展示 5h/7d 双窗口剩余额度% + 重置卡数量,按短窗口剩余降序排名 */
+export interface AntigravityGeminiQuotaWindow {
+  remainingPercent: number
+  validUntilMs: number
+}
+
+export type AntigravityGeminiQuota = Partial<Record<'5h' | '7d', AntigravityGeminiQuotaWindow>>
+
+/** 团队成员的 GPT 和 Gemini 额度分别取各自的短、长窗口。 */
 export interface TeamPeer {
   /** peer 标识 */
   id: string
@@ -136,7 +145,7 @@ export interface TeamPeer {
   isSelf: boolean
   /** 登录方式:api=API Key(无订阅额度,额度榜不展示) */
   authMode?: AuthMode
-  /** 剩余额度百分比(短窗口优先,排行主依据) */
+  /** GPT 单窗口行展示的剩余额度，优先取短窗口。 */
   remainingPercent?: number
   /** 短窗口(5h):标签 + 剩余百分比 */
   shortWindow?: { label: string; remainingPercent?: number }
@@ -144,6 +153,7 @@ export interface TeamPeer {
   longWindow?: { label: string; remainingPercent?: number }
   /** 可用重置卡数量 */
   resetCreditCount?: number
+  antigravityGeminiQuota?: AntigravityGeminiQuota
   /** 各窗口 token 消耗总数(1d/7d/30d);无数据的窗口不包含对应键 */
   tokenUsage?: Partial<Record<UsageWindow, number>>
   /** 各窗口估算花费总额(USD,1d/7d/30d);无数据的窗口不包含对应键 */
