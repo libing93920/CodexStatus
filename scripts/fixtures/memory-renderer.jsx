@@ -15,7 +15,7 @@ const root = createRoot(document.getElementById('root'))
 const listeners = new Map()
 const pendingVisibilityQueries = []
 const deliveries = new Map()
-const counts = { visibilityQueries: 0, panelReady: 0, settingsWrites: 0 }
+const counts = { visibilityQueries: 0, panelReady: 0, settingsWrites: 0, tokenUsageReads: 0 }
 let visible = false
 let now = 1_800_000_000_000
 let intervalId = 0
@@ -106,13 +106,10 @@ window.codexStatus = {
   },
   notifyCapsuleReady: async () => {},
   getNetworkEgress: async () => ({}),
-  getTokenUsage: async () => ({
-    available: false,
-    generatedAt: '',
-    days: [],
-    totals: {},
-    models: []
-  }),
+  getTokenUsage: async () => {
+    counts.tokenUsageReads++
+    return { available: false, generatedAt: '', days: [], totals: {}, models: [] }
+  },
   getSpendUsage: async () => ({ available: false, generatedAt: '', days: [], total: 0 }),
   updateSettings: async (patch) => {
     counts.settingsWrites++

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
 function normalizeLineEndings(source) {
@@ -127,6 +129,56 @@ test('关闭预热中的 Panel 会取消迟到的 ready', () => {
   assert.match(showPanelHandler, /setOpacity\(1\)/)
 })
 
+test('快捷方式重新启动时隐藏面板仅揭幕，已显示面板仅聚焦', () => {
+  const listener = mainSource.match(/app\.on\('second-instance', \(\) => \{[\s\S]*?\n  \}\)/)?.[0]
+  assert.ok(listener, 'missing second-instance listener')
+  const start = mainSource.indexOf('function openPanelWindow(')
+  assert.notEqual(start, -1, 'missing function openPanelWindow')
+  const end = mainSource.indexOf('\nfunction ', start + 1)
+  const { outputText: openPanel } = ts.transpileModule(mainSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  })
+
+  for (const visible of [false, true]) {
+    const calls = []
+    const runtime = {
+      app: { on: (event, callback) => callback() },
+      CHANNELS: { command: 'command' },
+      panelWindow: {
+        isDestroyed: () => false,
+        isVisible: () => visible,
+        focus: () => calls.push('focus'),
+        show: () => calls.push('direct show'),
+        setBounds: () => calls.push('bounds'),
+        setOpacity: (opacity) => calls.push(['opacity', opacity]),
+        showInactive: () => calls.push('prepaint'),
+        webContents: {
+          setBackgroundThrottling: (enabled) => calls.push(['throttling', enabled]),
+          send: (channel, payload) => calls.push([channel, { ...payload }])
+        }
+      },
+      currentPanelView: 'details',
+      panelRevealPending: false,
+      persistedState: { panel: {} },
+      resolvePanelBounds: () => ({})
+    }
+    runInNewContext(`${openPanel}\n${listener}`, runtime)
+    assert.deepEqual(
+      calls,
+      visible
+        ? ['focus']
+        : [
+            'bounds',
+            ['opacity', 0],
+            ['throttling', false],
+            'prepaint',
+            ['command', { type: 'reveal-panel' }]
+          ]
+    )
+    assert.equal(runtime.panelRevealPending, !visible)
+  }
+})
+
 test('隐藏 Panel 完成一帧绘制后再发送 ready', () => {
   const start = appSource.indexOf('// panel 窗口显示时机:')
   assert.notEqual(start, -1, 'missing panel ready effect')
@@ -134,7 +186,7 @@ test('隐藏 Panel 完成一帧绘制后再发送 ready', () => {
   const panelReadyEffect = appSource.slice(start, capsuleEffect)
 
   assert.equal(panelReadyEffect.match(/requestAnimationFrame/g)?.length, 2)
-  assert.match(panelReadyEffect, /void window\.codexStatus\.notifyPanelReady\(\)/)
+  assert.match(panelReadyEffect, /void window\.codexStatus\s*\.notifyPanelReady\(\)/)
 })
 
 test('Panel 内容不再执行 rise-in 动画', () => {

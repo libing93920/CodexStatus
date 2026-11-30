@@ -30,7 +30,6 @@ export type PanelView = 'details' | 'settings' | 'team'
 export type RendererWindowRole = 'capsule' | 'panel' | 'island' | 'hover'
 export type CapsuleViewMode = 'capsule' | 'orb'
 export type DockEdge = 'left' | 'right'
-export type RendererCommandType = 'show-panel-view'
 export type PanelFocusTarget = 'announcement' | 'messages'
 export type WindowKeeperState =
   | 'disabled'
@@ -368,13 +367,16 @@ export interface CapsuleMinimalPayload {
   size?: { width: number; height: number }
 }
 
-export interface RendererCommandPayload {
-  type: RendererCommandType
-  panelView: PanelView
-  /** 打开设置页后定位到检查更新区域(胶囊版本角标跳转用) */
-  focusUpdate?: boolean
-  focusTarget?: PanelFocusTarget
-}
+export type RendererCommandPayload =
+  | { type: 'reveal-panel' }
+  | {
+      type: 'show-panel-view'
+      panelView: PanelView
+      /** 打开设置页后定位到检查更新区域(胶囊版本角标跳转用) */
+      focusUpdate?: boolean
+      focusTarget?: PanelFocusTarget
+    }
+export type RendererCommandType = RendererCommandPayload['type']
 
 export interface ShowPanelOptions {
   focusUpdate?: boolean

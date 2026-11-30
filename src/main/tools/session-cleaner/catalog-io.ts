@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
 import { lstat, open, readdir, readFile } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import type { Readable } from 'node:stream'
 import { createZstdDecompress } from 'node:zlib'
 import path from 'node:path'
@@ -142,9 +143,22 @@ export function checkAbort(signal?: AbortSignal): void {
 export async function* readUtf8Lines(
   filePath: string,
   signal?: AbortSignal,
-  invalidUtf8: 'reject-file' | 'skip-line' = 'reject-file'
+  invalidUtf8: 'reject-file' | 'skip-line' = 'reject-file',
+  range?: {
+    handle: FileHandle
+    start: number
+    end: number
+    onChunk: (chunk: Buffer) => void
+    onFinalLineBytes: (bytes: number) => void
+  }
 ): AsyncGenerator<string, void> {
-  const input = createReadStream(filePath, { signal, highWaterMark: READ_CHUNK_BYTES })
+  const input = createReadStream(filePath, {
+    signal,
+    highWaterMark: READ_CHUNK_BYTES,
+    fd: range?.handle,
+    start: range?.start,
+    end: range?.end
+  })
   const compressed = filePath.endsWith('.jsonl.zst') ? createZstdDecompress() : undefined
   if (compressed) {
     input.on('error', (error) => compressed.destroy(error))
@@ -152,7 +166,7 @@ export async function* readUtf8Lines(
   }
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   try {
-    for await (const line of byteLines(compressed ?? input)) {
+    for await (const line of byteLines(compressed ?? input, range)) {
       checkAbort(signal)
       let decoded: string
       try {
@@ -169,10 +183,14 @@ export async function* readUtf8Lines(
   }
 }
 
-async function* byteLines(input: Readable): AsyncGenerator<Buffer, void> {
+async function* byteLines(
+  input: Readable,
+  observer?: { onChunk: (chunk: Buffer) => void; onFinalLineBytes: (bytes: number) => void }
+): AsyncGenerator<Buffer, void> {
   let pending: Buffer[] = []
   for await (const chunk of input) {
     const buffer = chunk as Buffer
+    observer?.onChunk(buffer)
     let start = 0
     while (start < buffer.length) {
       const newline = buffer.indexOf(10, start)
@@ -187,7 +205,11 @@ async function* byteLines(input: Readable): AsyncGenerator<Buffer, void> {
       start = newline + 1
     }
   }
-  if (pending.length) yield Buffer.concat(pending)
+  if (pending.length) {
+    const finalLine = Buffer.concat(pending)
+    observer?.onFinalLineBytes(finalLine.length)
+    yield finalLine
+  }
 }
 
 export async function collectFiles(options: {

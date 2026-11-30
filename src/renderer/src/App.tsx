@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WINDOW_PREFERENCES,
@@ -17,6 +17,7 @@ import {
   type PercentageMode,
   type ReactionMessage,
   type RendererWindowRole,
+  type TeamPeer,
   type ThemeId,
   type TokenUsageOverview,
   type UsageSnapshot,
@@ -150,6 +151,33 @@ function resolveAntigravitySidecarNotice(
   }
 }
 
+function rankTeamQuotaPeers(peers: TeamPeer[], isAntigravity: boolean): TeamPeer[] {
+  const eligible = isAntigravity
+    ? peers.flatMap((peer) => {
+        const shortRemaining = peer.antigravityGeminiQuota?.['5h']?.remainingPercent
+        const longRemaining = peer.antigravityGeminiQuota?.['7d']?.remainingPercent
+        if (shortRemaining === undefined && longRemaining === undefined) return []
+        return [
+          {
+            ...peer,
+            shortWindow: { label: '5h', remainingPercent: shortRemaining },
+            longWindow: { label: '7d', remainingPercent: longRemaining },
+            remainingPercent: longRemaining ?? shortRemaining
+          }
+        ]
+      })
+    : peers.filter((peer) => peer.authMode !== 'api')
+
+  // 先比较 7d，再比较 5h。缺项排在有效的 0% 之后。
+  return eligible.sort((a, b) => {
+    const byLong = (b.longWindow?.remainingPercent ?? -1) - (a.longWindow?.remainingPercent ?? -1)
+    if (byLong !== 0) return byLong
+    const byShort =
+      (b.shortWindow?.remainingPercent ?? -1) - (a.shortWindow?.remainingPercent ?? -1)
+    return byShort || (isAntigravity ? a.id.localeCompare(b.id) : 0)
+  })
+}
+
 function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<UsageSnapshot>(() => createEmptySnapshot())
   const [antigravityInstall, setAntigravityInstall] = useState<AntigravityInstallState>({
@@ -165,6 +193,7 @@ function App(): React.JSX.Element {
   })
   const [windowRole, setWindowRole] = useState<RendererWindowRole>('capsule')
   const [panelView, setPanelView] = useState<PanelView>('details')
+  const [panelVisible, setPanelVisible] = useState(false)
   const [panelRevealRequest, setPanelRevealRequest] = useState(0)
   const [tabMotionView, setTabMotionView] = useState<PanelView | null>(null)
   const [customRefreshInput, setCustomRefreshInput] = useState(
@@ -203,6 +232,7 @@ function App(): React.JSX.Element {
   const [focusUpdatePending, setFocusUpdatePending] = useState(false)
   const [focusTargetPending, setFocusTargetPending] = useState<PanelFocusTarget | null>(null)
   const aboutRowRef = useRef<HTMLDivElement | null>(null)
+  const panelHideGenerationRef = useRef(0)
   const capsulePointerRef = useRef<CapsulePointerState | null>(null)
   const minimalStageRef = useRef<CapsuleMinimalStage>('full')
   const minimalStageTimerRef = useRef<number | undefined>(undefined)
@@ -323,7 +353,8 @@ function App(): React.JSX.Element {
     const disposeIsland = window.codexStatus.onIslandUpdated(setIslandSnapshot)
 
     const disposeCommand = window.codexStatus.onCommand((payload) => {
-      if (payload.type !== 'show-panel-view') {
+      if (payload.type === 'reveal-panel') {
+        setPanelRevealRequest((value) => value + 1)
         return
       }
 
@@ -668,79 +699,44 @@ function App(): React.JSX.Element {
     settings.theme,
     settings.locale
   ])
-  // 先比较 7d，再比较 5h。缺项排在有效的 0% 之后。
-  const teamQuotaPeers = isAntigravity
-    ? (snapshot.teamPeers ?? [])
-        .flatMap((peer) => {
-          const shortRemaining = peer.antigravityGeminiQuota?.['5h']?.remainingPercent
-          const longRemaining = peer.antigravityGeminiQuota?.['7d']?.remainingPercent
-          if (shortRemaining === undefined && longRemaining === undefined) return []
-          return [
-            {
-              ...peer,
-              shortWindow: { label: '5h', remainingPercent: shortRemaining },
-              longWindow: { label: '7d', remainingPercent: longRemaining },
-              remainingPercent: longRemaining ?? shortRemaining
-            }
-          ]
-        })
-        .sort((a, b) => {
-          const byLong =
-            (b.longWindow.remainingPercent ?? -1) - (a.longWindow.remainingPercent ?? -1)
-          const byShort =
-            (b.shortWindow.remainingPercent ?? -1) - (a.shortWindow.remainingPercent ?? -1)
-          return byLong || byShort || a.id.localeCompare(b.id)
-        })
-    : [...(snapshot.teamPeers ?? [])]
-        .filter((peer) => peer.authMode !== 'api')
-        .sort((a, b) => {
-          const aLong = a.longWindow?.remainingPercent ?? -1
-          const bLong = b.longWindow?.remainingPercent ?? -1
-          if (bLong !== aLong) return bLong - aLong
-          const aShort = a.shortWindow?.remainingPercent ?? -1
-          const bShort = b.shortWindow?.remainingPercent ?? -1
-          return bShort - aShort
-        })
-  // Token 消耗排行榜:按选中窗口 token 总量降序(undefined 排末尾);横条按窗口内最大值归一化
-  const teamTokenPeers = [...(snapshot.teamPeers ?? [])].sort((a, b) => {
-    const at = a.tokenUsage?.[teamUsageWindow] ?? -1
-    const bt = b.tokenUsage?.[teamUsageWindow] ?? -1
-    return bt - at
-  })
-  const teamTokenMax = Math.max(
-    0,
-    ...teamTokenPeers.map((peer) => peer.tokenUsage?.[teamUsageWindow] ?? 0)
-  )
-  // 花费榜与 Token 榜共用窗口;缺失花费排在有效 0 之后,横条按真实最大值归一化
-  const teamCostPeers = [...(snapshot.teamPeers ?? [])].sort((a, b) => {
-    const ac = a.costUsage?.[teamUsageWindow] ?? -1
-    const bc = b.costUsage?.[teamUsageWindow] ?? -1
-    return bc - ac
-  })
-  const teamCostMax = Math.max(
-    0,
-    ...teamCostPeers.map((peer) => peer.costUsage?.[teamUsageWindow] ?? 0)
-  )
   const isQuotaTeamBoardAvailable = isAntigravity || (isCodex && snapshot.authMode === 'chatgpt')
   const effectiveTeamBoardMode =
     !isQuotaTeamBoardAvailable && teamBoardMode === 'quota' ? 'tokens' : teamBoardMode
   const isTeamUsageBoard = effectiveTeamBoardMode !== 'quota'
   const teamQuotaTitle = isAntigravity ? copy.teamGeminiBoard : copy.teamBoard
-  const teamUsagePeers = effectiveTeamBoardMode === 'cost' ? teamCostPeers : teamTokenPeers
-  const teamUsageMax = effectiveTeamBoardMode === 'cost' ? teamCostMax : teamTokenMax
+  const rankingPeers =
+    windowRole === 'panel' && panelView === 'team' && !showActivityManagement
+      ? snapshot.teamPeers
+      : undefined
+  const [teamBoardPeers, teamUsageMax] = useMemo((): [TeamPeer[], number] => {
+    if (!rankingPeers?.length) return [[], 0]
+    if (effectiveTeamBoardMode === 'quota')
+      return [rankTeamQuotaPeers(rankingPeers, isAntigravity), 0]
+
+    // 缺值排在有效的 0 之后，首位的用量是进度条的基准。
+    const metric = effectiveTeamBoardMode === 'cost' ? 'costUsage' : 'tokenUsage'
+    const ranked = [...rankingPeers].sort(
+      (a, b) => (b[metric]?.[teamUsageWindow] ?? -1) - (a[metric]?.[teamUsageWindow] ?? -1)
+    )
+    return [ranked, Math.max(0, ranked[0]?.[metric]?.[teamUsageWindow] ?? 0)]
+  }, [rankingPeers, effectiveTeamBoardMode, isAntigravity, teamUsageWindow])
   // 本机 peer 标识:供回声过滤(自己发的消息只进 panel 流,不驱动胶囊切换)
   const selfPeerId = snapshot.teamPeers?.find((peer) => peer.isSelf)?.id
   useEffect(() => {
     selfPeerIdRef.current = selfPeerId
   }, [selfPeerId])
   // 组内最高版本(含 self):排行榜"最新"基准,低于它的成员标黄点
-  const maxAppVersion = (snapshot.teamPeers ?? []).reduce<string | undefined>(
-    (max, peer) =>
-      peer.appVersion !== undefined &&
-      (max === undefined || compareSemver(peer.appVersion, max) > 0)
-        ? peer.appVersion
-        : max,
-    undefined
+  const maxAppVersion = useMemo(
+    () =>
+      snapshot.teamPeers?.reduce<string | undefined>(
+        (max, peer) =>
+          peer.appVersion !== undefined &&
+          (max === undefined || compareSemver(peer.appVersion, max) > 0)
+            ? peer.appVersion
+            : max,
+        undefined
+      ),
+    [snapshot.teamPeers]
   )
   // 点赞聚合:同一发送者对同一成员以最后一次动作生效,非今日事件不计(与 token 榜 1d 同为自然日)
   function aggregateReactions(targetPeerId: string): { count: number; selfLiked: boolean } {
@@ -929,20 +925,39 @@ function App(): React.JSX.Element {
     .filter(Boolean)
     .join(' ')
 
-  // panel 窗口显示时机:隐藏窗口需等新页面完成一帧绘制，避免 show 时先暴露旧帧。
+  useLayoutEffect(() => {
+    if (windowRole !== 'panel') return
+    return window.codexStatus.onPanelVisibilityChanged((visible) => {
+      if (visible) return
+      panelHideGenerationRef.current++
+      setPanelVisible(false)
+    })
+  }, [windowRole])
+
+  // panel 窗口显示时机:原生 show 可能只为透明预绘制，等主进程确认页面揭幕后才拉取详情数据。
   useLayoutEffect(() => {
     if (!ready || windowRole !== 'panel') {
       return
     }
 
+    let active = true
     let revealFrame = 0
     const commitFrame = window.requestAnimationFrame(() => {
       revealFrame = window.requestAnimationFrame(() => {
-        void window.codexStatus.notifyPanelReady()
+        const hideGeneration = panelHideGenerationRef.current
+        void window.codexStatus
+          .notifyPanelReady()
+          .then(() => window.codexStatus.getPanelVisibility())
+          .then((visible) => {
+            if (active && hideGeneration === panelHideGenerationRef.current)
+              setPanelVisible(visible)
+          })
+          .catch(() => undefined)
       })
     })
 
     return () => {
+      active = false
       window.cancelAnimationFrame(commitFrame)
       if (revealFrame !== 0) {
         window.cancelAnimationFrame(revealFrame)
@@ -1776,6 +1791,7 @@ function App(): React.JSX.Element {
                 generatedAt={isAntigravity ? snapshot.tokenUsageUpdatedAt : snapshot.generatedAt}
                 locale={settings.locale}
                 showCost={!isAntigravity}
+                visible={panelVisible}
               />
 
               <div className="panel__rows">
@@ -1964,12 +1980,12 @@ function App(): React.JSX.Element {
                           value={teamUsageWindow}
                         />
                       </div>
-                      {teamUsagePeers.length > 0 ? (
+                      {teamBoardPeers.length > 0 ? (
                         <div
                           className="team-board"
                           key={`${effectiveTeamBoardMode}-${teamUsageWindow}`}
                         >
-                          {teamUsagePeers.map((peer, index) => {
+                          {teamBoardPeers.map((peer, index) => {
                             const showLikes =
                               effectiveTeamBoardMode === 'tokens' && teamUsageWindow === '1d'
                             const like = showLikes ? aggregateReactions(peer.id) : undefined
@@ -2009,9 +2025,9 @@ function App(): React.JSX.Element {
                         </p>
                       )}
                     </>
-                  ) : teamQuotaPeers.length > 0 ? (
+                  ) : teamBoardPeers.length > 0 ? (
                     <div className="team-board" key={isAntigravity ? 'quota-gemini' : 'quota'}>
-                      {teamQuotaPeers.map((peer, index) => (
+                      {teamBoardPeers.map((peer, index) => (
                         <TeamRow
                           key={peer.id}
                           isSelf={peer.isSelf}

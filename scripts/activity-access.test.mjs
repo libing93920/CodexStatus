@@ -49,7 +49,9 @@ const handlers = registration.body.statements.filter(
 )
 assert.equal(handlers.length, 5)
 const code = ts.transpileModule(
-  `${functionNode('requireActivityPanel').getText(file)}\n${functionNode('queueSettingsUpdate').getText(file)}\n${functionNode('syncTeamActivity').getText(file)}\n${functionNode('refreshTeamAdminAccess').getText(file)}\n${functionNode('createPreferencesPayload').getText(file)}\n${handlers.map((node) => node.getText(file)).join('\n')}`,
+  functionNode('shouldWarmAntigravityUsage').getText(file) +
+    '\n' +
+    `${functionNode('requireActivityPanel').getText(file)}\n${functionNode('queueSettingsUpdate').getText(file)}\n${functionNode('syncTeamActivity').getText(file)}\n${functionNode('refreshTeamAdminAccess').getText(file)}\n${functionNode('createPreferencesPayload').getText(file)}\n${handlers.map((node) => node.getText(file)).join('\n')}`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
 ).outputText
 
@@ -105,6 +107,9 @@ function fixture(group = '9527GM', initiallyAllowed = true) {
     windowKeeper: undefined,
     syncLaunchAtLoginPreference: normalizeSettings,
     queuePersistState: () => {},
+    expireUsageCache: () => {},
+    warmAllAgentUsageTotals: async () => undefined,
+    syncTeamUsageTotals: () => {},
     syncRefreshTimer: () => {},
     refreshTrayMenu: () => {},
     broadcastPreferences: () => {},

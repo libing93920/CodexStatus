@@ -130,7 +130,7 @@ function createUsageCardHarness(codexStatus) {
   function render(props) {
     hookIndex = 0
     scheduledEffects = []
-    const tree = components.UsageCard(props)
+    const tree = components.UsageCard({ visible: true, ...props })
     return { tree, effects: scheduledEffects }
   }
 
@@ -458,6 +458,110 @@ test('自定义区间刷新时保留结果，更换区间后忽略旧请求', as
   assert.equal(modelTotal(), 400)
 })
 
+test('隐藏详情时暂停用量与账单请求，重开重查自定义区间并忽略旧结果', async () => {
+  const preset = []
+  const billing = []
+  const ranges = []
+  const defer = (queue, ...args) => new Promise((resolve) => queue.push({ args, resolve }))
+  const harness = createUsageCardHarness({
+    getTokenUsage: (window) => defer(preset, window),
+    getSpendUsage: (window) => defer(billing, window),
+    getTokenUsageRange: (start, end) => defer(ranges, start, end)
+  })
+  const props = { locale: 'en-US', authMode: 'api' }
+  const render = (visible, generatedAt) => {
+    const view = harness.render({ ...props, visible, generatedAt })
+    harness.commit(view.effects)
+    return view
+  }
+  const requestCounts = () => [preset.length, billing.length, ranges.length]
+  render(false, 'initial')
+  render(false, 'updated while hidden')
+  assert.deepEqual(requestCounts(), [0, 0, 0])
+
+  let view = render(true, 'updated while hidden')
+  assert.deepEqual(requestCounts(), [3, 3, 0])
+  findElement(view.tree, (node) => Array.isArray(node.props?.options)).props.onChange('custom')
+  view = render(true, 'updated while hidden')
+  findElement(view.tree, (node) => node.type === harness.exports.RangePanel).props.onCustom(10, 20)
+  render(true, 'updated while hidden')
+  ranges[0].resolve(usageOverview(4))
+  await flushPromises()
+
+  render(true, 'refresh before hide')
+  render(false, 'refresh before hide')
+  render(false, 'latest')
+  assert.deepEqual(requestCounts(), [6, 6, 2])
+
+  view = render(true, 'latest')
+  assert.equal(costValue(view, harness.exports), '$4')
+  assert.deepEqual(requestCounts(), [9, 9, 3])
+  assert.deepEqual(
+    ranges.map((request) => request.args),
+    [
+      [10, 20],
+      [10, 20],
+      [10, 20]
+    ]
+  )
+  ranges[2].resolve(usageOverview(8))
+  ranges[1].resolve(usageOverview(99))
+  await flushPromises()
+  assert.equal(costValue(render(true, 'latest'), harness.exports), '$8')
+  assert.deepEqual(requestCounts(), [9, 9, 3])
+})
+
+test('同一快照重开时重新查询，但在成功前保留真实账单', async () => {
+  const bills = []
+  const harness = createUsageCardHarness({
+    getTokenUsage: () => Promise.resolve(usageOverview(5)),
+    getSpendUsage: () => new Promise((resolve) => bills.push(resolve))
+  })
+  const render = (visible) => {
+    const view = harness.render({ locale: 'en-US', authMode: 'api', generatedAt: 'same', visible })
+    harness.commit(view.effects)
+    return view
+  }
+  render(true)
+  for (const resolve of bills) resolve({ available: true, days: [], total: 42 })
+  await flushPromises()
+  render(false)
+  render(true)
+  assert.equal(bills.length, 6)
+  assert.equal(costValue(render(true), harness.exports), '$42')
+})
+
+test('隐藏时换 API 快照，揭幕首帧只使用估算直至新账单到达', async () => {
+  const bills = []
+  const harness = createUsageCardHarness({
+    getTokenUsage: () => Promise.resolve(usageOverview(5)),
+    getSpendUsage: () => new Promise((resolve) => bills.push(resolve))
+  })
+  const render = (visible, generatedAt) => {
+    const view = harness.render({ locale: 'en-US', authMode: 'api', visible, generatedAt })
+    harness.commit(view.effects)
+    return view
+  }
+  render(true, 'account-a')
+  for (const resolve of bills) resolve({ available: true, days: [], total: 42 })
+  await flushPromises()
+  assert.equal(costValue(render(true, 'account-a'), harness.exports), '$42')
+
+  render(false, 'account-a')
+  const hidden = render(false, 'account-b')
+  assert.equal(costValue(hidden, harness.exports), '$5')
+  assert.equal(realSpendHint(hidden), false)
+  assert.equal(bills.length, 3)
+
+  const firstVisible = render(true, 'account-b')
+  assert.equal(costValue(firstVisible, harness.exports), '$5')
+  assert.equal(realSpendHint(firstVisible), false)
+  assert.equal(bills.length, 6)
+  for (const resolve of bills.slice(3)) resolve({ available: true, days: [], total: 88 })
+  await flushPromises()
+  assert.equal(costValue(render(true, 'account-b'), harness.exports), '$88')
+})
+
 test('团队用量提示区分 Antigravity 未上报和显式零用量', () => {
   const { TeamUsageRow } = loadRendererModule(controlsSource, {
     require(name) {
@@ -497,6 +601,7 @@ test('App 按 Agent 重置用量卡，Antigravity 使用独立用量时间戳', 
     return attribute.initializer.expression.getText(appFile)
   }
   assert.equal(prop('key'), 'settings.agentId')
+  assert.equal(prop('visible'), 'panelVisible')
   const snapshot = { tokenUsageUpdatedAt: 'tokens-time', generatedAt: 'quota-time' }
   for (const [isAntigravity, expectedTime] of [
     [true, 'tokens-time'],

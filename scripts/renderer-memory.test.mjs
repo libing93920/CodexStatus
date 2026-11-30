@@ -183,6 +183,71 @@ async function runHiddenPanelRetention() {
   console.log('PASS hidden panel retains subscriptions, DOM, scroll and unsaved draft')
 }
 
+async function runPanelUsageVisibility() {
+  await createFixture('role=panel&reset=false')
+  await waitFor('memoryFixture.counts.panelReady > 0 && memoryFixture.pendingQueries() > 0')
+  await evaluate('memoryFixture.resolveQueries(false)')
+  assert.equal(await evaluate('memoryFixture.counts.tokenUsageReads'), 0)
+
+  await evaluate('memoryFixture.setVisible(true)')
+  await delay(20)
+  assert.equal(await evaluate('memoryFixture.counts.tokenUsageReads'), 0, 'transparent prepaint')
+  await requestPanelReveal({ type: 'show-panel-view', panelView: 'details' })
+  await evaluate('memoryFixture.resolveQueries(true)')
+  await waitFor('memoryFixture.counts.tokenUsageReads === 3')
+
+  await evaluate(`(() => {
+    memoryFixture.setVisible(false)
+    memoryFixture.setNow(memoryFixture.now() + 30_000)
+    memoryFixture.emit('snapshot', memoryFixture.makeSnapshot())
+  })()`)
+  await delay(20)
+  assert.equal(await evaluate('memoryFixture.counts.tokenUsageReads'), 3)
+  await evaluate('memoryFixture.setVisible(true)')
+  await requestPanelReveal({ type: 'show-panel-view', panelView: 'details' })
+  await evaluate('memoryFixture.setVisible(false); memoryFixture.resolveQueries(true)')
+  await delay(20)
+  assert.equal(await evaluate('memoryFixture.counts.tokenUsageReads'), 3, 'stale reveal response')
+  await evaluate('memoryFixture.setVisible(true)')
+  await requestPanelReveal({ type: 'reveal-panel' })
+  await evaluate('memoryFixture.resolveQueries(true)')
+  await waitFor('memoryFixture.counts.tokenUsageReads === 6')
+  await verifyShortcutReopenKeepsTab()
+  window.destroy()
+  window = undefined
+  console.log('PASS usage reads only after panel reveal and refreshes after reopen')
+}
+
+async function requestPanelReveal(command) {
+  const ready = await evaluate('memoryFixture.counts.panelReady')
+  await evaluate(`memoryFixture.emit('command', ${JSON.stringify(command)})`)
+  await waitFor(`memoryFixture.counts.panelReady > ${ready} && memoryFixture.pendingQueries() > 0`)
+}
+
+async function verifyShortcutReopenKeepsTab() {
+  const usageReads = await evaluate('memoryFixture.counts.tokenUsageReads')
+  for (const [label, view] of [
+    ['Team', 'team'],
+    ['Settings', 'settings']
+  ]) {
+    await evaluate(`Array.from(document.querySelectorAll('[role=tab]'))
+      .find((tab) => tab.textContent.trim() === ${JSON.stringify(label)}).click()`)
+    await waitFor(`document.querySelector('.panel--${view}')`)
+    await evaluate('memoryFixture.setVisible(false)')
+    await evaluate('memoryFixture.setVisible(true)')
+    await requestPanelReveal({ type: 'reveal-panel' })
+    await evaluate('memoryFixture.resolveQueries(true)')
+    assert.equal(
+      await evaluate(
+        `document.querySelector('[role=tab][aria-selected="true"]').textContent.trim()`
+      ),
+      label
+    )
+    assert.equal(await evaluate('memoryFixture.counts.tokenUsageReads'), usageReads)
+  }
+  console.log('PASS shortcut reveal keeps tabs selected inside the panel')
+}
+
 async function runTimezoneFormats() {
   await createFixture('role=panel&reset=false')
   await waitFor("document.querySelector('.panel')")
@@ -214,6 +279,7 @@ async function run() {
   await runPanelTicksAndVisibility()
   await runDeferredVisibilityRace()
   await runHiddenPanelRetention()
+  await runPanelUsageVisibility()
   await runTimezoneFormats()
 }
 

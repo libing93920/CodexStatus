@@ -16,9 +16,13 @@ import {
   type UsageEvent
 } from './agents.ts'
 import {
+  appendAntigravityUsageEvents,
   listAntigravityTranscripts,
-  readAntigravityUsageSteps,
-  resolveAntigravityUsageEvents,
+  pruneAntigravityUsageFile,
+  readAntigravityUsageFile,
+  sameTranscriptVersion,
+  type AntigravityTranscript,
+  type AntigravityUsageFile,
   type AntigravityUsageStep
 } from './antigravity-usage.ts'
 import { computeCost, normalizeModel } from './rate.ts'
@@ -53,15 +57,11 @@ type FileState =
       parser: SessionParserState
     }
   | { kind: 'claude'; mtimeMs: number; events: UsageEvent[] }
-  | { kind: 'antigravity'; mtimeMs: number; size: number; steps: Map<number, AntigravityUsageStep> }
+  | ({ kind: 'antigravity' } & AntigravityUsageFile)
 
-interface CacheEntry {
+interface CacheEntry extends IncrementalScanResult {
   generation: number
   fetchedAtMs: number
-  days: DayMap
-  events: UsageEvent[]
-  /** 文件级增量状态:path → 该文件上次解析产物 */
-  files: Map<string, FileState>
   /** 最近一次全量重扫时间戳;距上次超过 FULL_RESCAN_INTERVAL_MS 强制全量对账 */
   fullScannedAtMs: number
 }
@@ -70,6 +70,7 @@ interface CacheEntry {
 interface ScannedData {
   days: DayMap
   events: UsageEvent[]
+  antigravityCutoffMs?: number
 }
 
 /** 一次扫描的完整产物:在 ScannedData 基础上附带文件级增量状态 */
@@ -80,7 +81,10 @@ interface IncrementalScanResult extends ScannedData {
 // 每工具独立缓存，团队榜汇总时互不覆盖。
 const cacheByAgent = new Map<AgentId, CacheEntry>()
 // 并发去重:同一 agent 的并发扫描复用同一 Promise,避免 3 窗口并行拉取时重复扫描
-const inflightByAgent = new Map<AgentId, { generation: number; promise: Promise<ScannedData> }>()
+const inflightByAgent = new Map<
+  AgentId,
+  { generation: number; antigravityCutoffMs?: number; promise: Promise<ScannedData> }
+>()
 let usageCacheGeneration = 0
 let scanRevision = 0
 type AgentTokenTotals = Partial<Record<UsageWindow, Partial<Record<AgentId, number>>>>
@@ -196,8 +200,14 @@ export function invalidateUsageCache(): void {
 }
 
 /** 切换工具时重新检查文件，同时保留可供排行使用的最近成功结果。 */
-export function expireUsageCache(): void {
+export function expireUsageCache({
+  releaseAntigravity = false
+}: { releaseAntigravity?: boolean } = {}): void {
   usageCacheGeneration += 1
+  if (releaseAntigravity && cacheByAgent.delete('antigravity')) {
+    scanRevision += 1
+    publishUsageTotals(Date.now())
+  }
 }
 
 const ALL_AGENTS: readonly AgentId[] = ['codex', 'claude', 'opencode', 'antigravity']
@@ -205,10 +215,15 @@ const ALL_WINDOWS: readonly UsageWindow[] = ['1d', '7d', '30d']
 
 /** 缓存每工具每窗口的 Token 和已有费用汇总，供团队榜排名和分段。 */
 export async function warmAllAgentUsageTotals({
+  includeAntigravity = true,
   recheckAntigravity = false
-}: { recheckAntigravity?: boolean } = {}): Promise<AgentTokenTotals | undefined> {
+}: {
+  includeAntigravity?: boolean
+  recheckAntigravity?: boolean
+} = {}): Promise<AgentTokenTotals | undefined> {
   const generation = usageCacheGeneration
   for (const agentId of ALL_AGENTS) {
+    if (agentId === 'antigravity' && !includeAntigravity) continue
     const recheck = recheckAntigravity && agentId === 'antigravity'
     await loadScanned(agentId, recheck).catch(() => undefined)
     if (generation !== usageCacheGeneration) return undefined
@@ -220,8 +235,17 @@ async function loadUsageDetail(
   agentId: AgentId
 ): Promise<{ usage: ScannedData; readAtMs: number }> {
   const generation = usageCacheGeneration
-  const usage = await loadScanned(agentId)
-  const readAtMs = Date.now()
+  let usage = await loadScanned(agentId)
+  let readAtMs = Date.now()
+  if (
+    generation === usageCacheGeneration &&
+    usage.antigravityCutoffMs !== undefined &&
+    antigravityUsageCutoffAt(readAtMs) < usage.antigravityCutoffMs
+  ) {
+    // 读取期间跨日回拨会扩大窗口，只补读一次，保留读取失败时的旧结果。
+    usage = await loadScanned(agentId)
+    readAtMs = Date.now()
+  }
   if (generation === usageCacheGeneration) publishUsageTotals(readAtMs)
   return { usage, readAtMs }
 }
@@ -266,34 +290,61 @@ function publishUsageTotals(readAtMs: number): AgentTokenTotals {
 async function loadScanned(agentId: AgentId, recheck = false): Promise<ScannedData> {
   const now = Date.now()
   const generation = usageCacheGeneration
+  const antigravityCutoffMs = agentId === 'antigravity' ? antigravityUsageCutoffAt(now) : undefined
   const cached = cacheByAgent.get(agentId)
-  if (!recheck && cached?.generation === generation && now - cached.fetchedAtMs < CACHE_TTL_MS) {
+  if (
+    !recheck &&
+    cached?.generation === generation &&
+    now >= cached.fetchedAtMs &&
+    now - cached.fetchedAtMs < CACHE_TTL_MS &&
+    cached.antigravityCutoffMs === antigravityCutoffMs
+  ) {
     return cached
   }
   const existing = inflightByAgent.get(agentId)
   if (existing) {
-    if (!recheck && existing.generation === generation) return existing.promise
-    // 切换工具或手动重查后，需要等已有扫描结束，再读取最新文件。
+    if (
+      !recheck &&
+      existing.generation === generation &&
+      existing.antigravityCutoffMs === antigravityCutoffMs
+    ) {
+      return existing.promise
+    }
+    // 新时间窗或重查需要等待同来源的当前扫描结束。
     await existing.promise.catch(() => undefined)
+    if (generation !== usageCacheGeneration) throw new Error('用量请求已失效')
     return loadScanned(agentId, recheck)
   }
   const promise = (async () => {
     try {
-      // 距上次全量重扫超时则强制全量,否则用上次文件状态做增量 diff
+      // 手动重查和定期核对不依赖追加判定，能纠正文件中段的就地修改。
       const forceFull =
-        cached !== undefined && now - cached.fullScannedAtMs >= FULL_RESCAN_INTERVAL_MS
-      const prevFiles = forceFull ? undefined : cached?.files
-      const scanned = await scanIncrementally(agentId, prevFiles)
+        (agentId === 'antigravity' && recheck) ||
+        (cached !== undefined && now - cached.fullScannedAtMs >= FULL_RESCAN_INTERVAL_MS)
+      const previous = forceFull ? undefined : cached
+      const scanned =
+        antigravityCutoffMs === undefined
+          ? await scanIncrementally(agentId, previous?.files)
+          : await incrementalScanAntigravity(previous, antigravityCutoffMs)
       if (generation === usageCacheGeneration) {
-        cacheByAgent.set(agentId, {
-          ...scanned,
-          generation,
-          fetchedAtMs: now,
-          fullScannedAtMs: forceFull ? now : (cached?.fullScannedAtMs ?? now)
-        })
-        scanRevision += 1
+        if (cached === scanned) {
+          cached.generation = generation
+          cached.fetchedAtMs = now
+        } else {
+          cacheByAgent.set(agentId, {
+            ...scanned,
+            generation,
+            fetchedAtMs: now,
+            fullScannedAtMs: forceFull ? now : (cached?.fullScannedAtMs ?? now)
+          })
+          scanRevision += 1
+        }
       }
-      return { days: scanned.days, events: scanned.events }
+      return {
+        days: scanned.days,
+        events: scanned.events,
+        antigravityCutoffMs: scanned.antigravityCutoffMs
+      }
     } catch (error) {
       if (!cached || cacheByAgent.get(agentId) !== cached) throw error
       // 明细和排行都沿用最近成功的结果，下一次刷新仍需尝试读取。
@@ -303,7 +354,7 @@ async function loadScanned(agentId: AgentId, recheck = false): Promise<ScannedDa
       inflightByAgent.delete(agentId)
     }
   })()
-  inflightByAgent.set(agentId, { generation, promise })
+  inflightByAgent.set(agentId, { generation, antigravityCutoffMs, promise })
   return promise
 }
 
@@ -319,9 +370,6 @@ async function scanIncrementally(
   if (agentId === 'claude') {
     return incrementalScanClaude(prevFiles)
   }
-  if (agentId === 'antigravity') {
-    return incrementalScanAntigravity(prevFiles)
-  }
   if (agentId !== 'opencode') throw new Error(`不支持的用量来源：${agentId}`)
   const cutoffMs = Date.now() - OPENCODE_SCAN_WINDOW_MS
   const live = await scanOpenCodeEvents(cutoffMs)
@@ -332,19 +380,71 @@ async function scanIncrementally(
 }
 
 async function incrementalScanAntigravity(
-  prevFiles: Map<string, FileState> | undefined
+  previous: IncrementalScanResult | undefined,
+  cutoffMs: number
 ): Promise<IncrementalScanResult> {
-  const cutoffMs = windowStartMs('30d')
   const entries = await listAntigravityTranscripts(cutoffMs)
+  if (
+    previous?.antigravityCutoffMs === cutoffMs &&
+    haveSameAntigravityTranscripts(entries, previous.files)
+  ) {
+    return previous
+  }
+  // 时钟或时区回退时，需要重新解析此前被日期窗口排除的记录。
+  const prevFiles =
+    previous?.antigravityCutoffMs !== undefined && previous.antigravityCutoffMs <= cutoffMs
+      ? previous.files
+      : undefined
+  const cutoffAdvanced = prevFiles !== undefined && previous?.antigravityCutoffMs !== cutoffMs
   const files = new Map<string, FileState>()
-  const bySession = new Map<string, Map<number, AntigravityUsageStep>>()
-  for (const { sessionId, filePath, mtimeMs, size } of entries) {
-    const prev = prevFiles?.get(filePath)
-    const unchanged = prev?.kind === 'antigravity' && prev.mtimeMs === mtimeMs && prev.size === size
-    const steps = unchanged ? prev.steps : await readAntigravityUsageSteps(filePath, cutoffMs)
-    if (!steps) continue
-    files.set(filePath, { kind: 'antigravity', mtimeMs, size, steps })
-    const merged = bySession.get(sessionId) ?? new Map<number, AntigravityUsageStep>()
+  const bySession = new Map<string, Array<ReadonlyMap<number, AntigravityUsageStep>>>()
+  for (const entry of entries) {
+    const cached = prevFiles?.get(entry.filePath)
+    const prev =
+      cached?.kind === 'antigravity' && cached.sessionId === entry.sessionId ? cached : undefined
+    const loaded =
+      prev && sameTranscriptVersion(prev, entry)
+        ? prev
+        : await readAntigravityUsageFile(entry, cutoffMs, prev)
+    if (!loaded || files.has(loaded.filePath)) continue
+    const file = prev && cutoffAdvanced ? pruneAntigravityUsageFile(loaded, cutoffMs) : loaded
+    files.set(file.filePath, { ...file, kind: 'antigravity' })
+    const sources = bySession.get(file.sessionId)
+    if (sources) sources.push(file.steps)
+    else bySession.set(file.sessionId, [file.steps])
+  }
+  const events: UsageEvent[] = []
+  for (const sources of bySession.values()) {
+    const steps = sources.length === 1 ? sources[0] : mergeAntigravitySteps(sources, cutoffMs)
+    appendAntigravityUsageEvents(steps, cutoffMs, events)
+  }
+  return { days: aggregateDays(events), events, files, antigravityCutoffMs: cutoffMs }
+}
+
+function haveSameAntigravityTranscripts(
+  entries: AntigravityTranscript[],
+  previous: Map<string, FileState>
+): boolean {
+  if (entries.length !== previous.size) return false
+  // 不同来源的顺序决定重复步骤的优先级。
+  const versions = previous.values()
+  return entries.every((entry) => {
+    const cached = versions.next().value
+    return (
+      cached?.kind === 'antigravity' &&
+      cached.filePath === entry.filePath &&
+      cached.sessionId === entry.sessionId &&
+      sameTranscriptVersion(cached, entry)
+    )
+  })
+}
+
+function mergeAntigravitySteps(
+  sources: ReadonlyMap<number, AntigravityUsageStep>[],
+  cutoffMs: number
+): Map<number, AntigravityUsageStep> {
+  const merged = new Map<number, AntigravityUsageStep>()
+  for (const steps of sources) {
     for (const [index, step] of steps) {
       const isUsage = typeof step !== 'string'
       if (isUsage && step.ts < cutoffMs) continue
@@ -353,10 +453,8 @@ async function incrementalScanAntigravity(
       if (previous === undefined || (typeof previous === 'string' && isUsage))
         merged.set(index, step)
     }
-    bySession.set(sessionId, merged)
   }
-  const events = [...bySession.values()].flatMap(resolveAntigravityUsageEvents)
-  return { days: aggregateDays(events), events, files }
+  return merged
 }
 
 // Claude 增量扫描:按 mtime diff 只重扫变化/新增文件,未变化文件复用上次事件(无跨文件去重)
@@ -505,6 +603,10 @@ function windowStartMs(window: UsageWindow, today = toLocalDayKey(new Date())): 
   const earliest = addDays(today, -(WINDOW_DAYS[window] - 1))
   const [year, month, day] = earliest.split('-').map(Number)
   return new Date(year, month - 1, day).getTime()
+}
+
+function antigravityUsageCutoffAt(now: number): number {
+  return windowStartMs('30d', toLocalDayKey(new Date(now)))
 }
 
 // 收集所有 Codex JSONL 文件(按路径排序,保证遍历顺序确定)

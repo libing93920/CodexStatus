@@ -7,6 +7,11 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import {
+  listAntigravityTranscripts,
+  pruneAntigravityUsageFile,
+  readAntigravityUsageFile
+} from '../src/main/services/antigravity-usage.ts'
+import {
   expireUsageCache,
   getCachedAgentTokenTotals,
   getCachedCostTotals,
@@ -68,13 +73,39 @@ async function mockTranscriptRead(t, transcript, read) {
   const canonical = await fs.realpath(transcript)
   const open = nodeFs.createReadStream
   const mock = t.mock.method(nodeFs, 'createReadStream', (file, options) =>
-    file === canonical ? Readable.from(read()) : open(file, options)
+    file === canonical ? Readable.from(read(() => open(file, options))) : open(file, options)
   )
   syncBuiltinESMExports()
   return () => {
     mock.mock.restore()
     syncBuiltinESMExports()
   }
+}
+
+async function mockTranscriptOpen(t, transcript, beforeOpen) {
+  const canonical = await fs.realpath(transcript)
+  const open = fs.open
+  const mock = t.mock.method(fs, 'open', async (filePath, ...options) => {
+    if (filePath === canonical) await beforeOpen()
+    return open(filePath, ...options)
+  })
+  return () => mock.mock.restore()
+}
+
+function observeTranscriptReads(t) {
+  const starts = []
+  const open = nodeFs.createReadStream
+  const mock = t.mock.method(nodeFs, 'createReadStream', (file, options) => {
+    if (typeof file === 'string' && path.basename(file) === 'transcript_full.jsonl')
+      starts.push(options?.start ?? 0)
+    return open(file, options)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  })
+  return starts
 }
 
 test('Antigravity 会话按步骤去重并汇总新输入、缓存读写、输出到详情和排行', async (t) => {
@@ -238,6 +269,34 @@ test('Antigravity 明细与排行以同一时间为准跨过午夜', async (t) =
   }
 })
 
+test('Antigravity 时间窗前移后释放过期步骤并保留旧模型选择', async (t) => {
+  const { directory, now } = await fixture(t)
+  const old = now - DAY_MS
+  const cutoff = now - SECOND_MS * 2
+  const filename = await writeTranscript(directory, CLI_ROOT + '/aged-tail', [
+    response(1, old, { output_tokens: 10 }),
+    {
+      step_index: 2,
+      type: 'USER_INPUT',
+      content: 'changed setting \x60Model Selection\x60 from None to Gemini 3 Flash.'
+    },
+    response(3, old, { output_tokens: 20 }),
+    response(3, now - SECOND_MS, { output_tokens: 30 })
+  ])
+  const [entry] = await listAntigravityTranscripts(now - 2 * DAY_MS)
+  const scanned = await readAntigravityUsageFile(entry, now - 2 * DAY_MS)
+  const pruned = pruneAntigravityUsageFile(scanned, cutoff)
+  assert.deepEqual([...scanned.steps.keys()], [1, 2, 3])
+  assert.deepEqual([...pruned.steps.keys()], [2, 3])
+  assert.equal(pruned.steps.get(2), 'gemini-3-flash')
+  assert.deepEqual(pruned.tailUndo, { index: 3, step: undefined })
+
+  await fs.appendFile(filename, ' malformed\n')
+  const [grown] = await listAntigravityTranscripts(now - 2 * DAY_MS)
+  const afterAppend = await readAntigravityUsageFile(grown, cutoff, pruned)
+  assert.deepEqual([...afterAppend.steps], [[2, 'gemini-3-flash']])
+})
+
 test('Antigravity 手动重查立即读到缓存期内新增的步骤', async (t) => {
   const { directory, now } = await fixture(t)
   const transcript = await writeTranscript(directory, `${DESKTOP_ROOT}/manual-refresh`, [
@@ -251,6 +310,238 @@ test('Antigravity 手动重查立即读到缓存期内新增的步骤', async (t
   assert.equal((await warmAllAgentUsageTotals())['1d'].antigravity, 20)
   assert.equal((await warmAllAgentUsageTotals({ recheckAntigravity: true }))['1d'].antigravity, 30)
   assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 30)
+})
+
+test('Antigravity 从尾部处理新增记录并恢复被无效末行覆盖的步骤', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const original = JSON.stringify(response(1, at, { output_tokens: 30 }))
+  const overwritten = JSON.stringify(response(1, at, { output_tokens: 20 }))
+  const ignored = JSON.stringify({ type: 'TOOL', content: 'x'.repeat(24 * 1024) })
+  const prefix = original + '\n' + ignored + '\n'
+  const file = await writeTranscript(directory, DESKTOP_ROOT + '/append', [
+    original,
+    ignored,
+    overwritten
+  ])
+  const starts = observeTranscriptReads(t)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 20)
+
+  const next = JSON.stringify(response(2, at, { output_tokens: 10 }))
+  await fs.appendFile(file, ' malformed\n' + next.slice(0, -3))
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 30)
+  assert.deepEqual(starts, [0, Buffer.byteLength(prefix)])
+
+  await fs.appendFile(file, next.slice(-3) + '\n')
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 40)
+  const completedSize = (await fs.stat(file)).size
+  await fs.appendFile(file, JSON.stringify(response(3, at, { output_tokens: 5 })) + '\n')
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 45)
+  assert.deepEqual(starts, [
+    0,
+    Buffer.byteLength(prefix),
+    Buffer.byteLength(prefix + overwritten + ' malformed\n'),
+    completedSize
+  ])
+})
+
+test('Antigravity 覆盖增长、截断和替换时重新读取完整文件', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const padding = { type: 'TOOL', content: 'x'.repeat(24 * 1024) }
+  const file = await writeTranscript(directory, CLI_ROOT + '/rewrite', [
+    response(1, at, { output_tokens: 20 }),
+    padding
+  ])
+  const starts = observeTranscriptReads(t)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 20)
+  await writeTranscript(directory, CLI_ROOT + '/rewrite', [
+    response(1, at, { output_tokens: 90 }),
+    padding,
+    response(2, at, { output_tokens: 10 })
+  ])
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 100)
+  await fs.writeFile(file, JSON.stringify(response(1, at, { output_tokens: 12 })))
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 12)
+  await fs.writeFile(file + '.next', JSON.stringify(response(1, at, { output_tokens: 123 })))
+  await fs.rename(file + '.next', file)
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 123)
+  assert.deepEqual(starts, [0, 0, 0, 0])
+})
+
+test('普通刷新识别同一日志的中段改写后增长', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const padding = JSON.stringify({ type: 'TOOL', content: 'x'.repeat(8 * 1024) })
+  const file = await writeTranscript(directory, CLI_ROOT + '/middle-rewrite', [
+    padding,
+    response(1, at, { output_tokens: 10 }),
+    padding
+  ])
+  assert.equal((await warmAllAgentUsageTotals())['1d'].antigravity, 10)
+
+  const before = await fs.stat(file)
+  const handle = await fs.open(file, 'r+')
+  try {
+    const updated = JSON.stringify(response(1, at, { output_tokens: 90 }))
+    const write = await handle.write(updated, Buffer.byteLength(padding + '\n'), 'utf8')
+    assert.equal(write.bytesWritten, Buffer.byteLength(updated))
+  } finally {
+    await handle.close()
+  }
+  await fs.appendFile(file, '\n' + JSON.stringify(response(2, at, { output_tokens: 11 })))
+  const after = await fs.stat(file)
+  assert.equal(after.ino, before.ino)
+  assert.ok(after.size > before.size)
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  const totals = await warmAllAgentUsageTotals()
+  assert.equal(totals['1d'].antigravity, 101)
+})
+
+for (const [state, hasCache] of [
+  ['冷读', false],
+  ['已有缓存', true]
+]) {
+  test(`Antigravity ${state}扫描到边界后追加，保留当前用量与其他会话`, async (t) => {
+    const { directory, now } = await fixture(t)
+    const at = now - SECOND_MS
+    const active = await writeTranscript(directory, DESKTOP_ROOT + '/active-append', [
+      response(1, at, { output_tokens: 20 }),
+      ''
+    ])
+    if (hasCache) assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 20)
+    await fs.appendFile(active, JSON.stringify(response(2, at, { output_tokens: 11 })) + '\n')
+    await writeTranscript(directory, DESKTOP_ROOT + '/other-session', [
+      response(1, at, { output_tokens: 50 })
+    ])
+    t.mock.timers.tick(AFTER_CACHE_MS)
+
+    let appended = false
+    const restore = await mockTranscriptRead(t, active, async function* (read) {
+      yield* read()
+      if (!appended) {
+        appended = true
+        await fs.appendFile(active, JSON.stringify(response(3, at, { output_tokens: 7 })) + '\n')
+      }
+    })
+    try {
+      assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 81)
+      assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 81)
+      assert.equal(appended, true)
+    } finally {
+      restore()
+    }
+    t.mock.timers.tick(AFTER_CACHE_MS)
+    assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 88)
+    assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 88)
+  })
+}
+
+test('Antigravity 枚举后打开前日志增长，按实际文件大小读取', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const transcript = await writeTranscript(directory, DESKTOP_ROOT + '/append-before-open', [
+    response(1, at, { output_tokens: 20 }),
+    ''
+  ])
+  let appended = false
+  const restore = await mockTranscriptOpen(t, transcript, async () => {
+    if (!appended) {
+      appended = true
+      await fs.appendFile(transcript, JSON.stringify(response(2, at, { output_tokens: 7 })) + '\n')
+    }
+  })
+  try {
+    assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 27)
+    assert.equal(appended, true)
+  } finally {
+    restore()
+  }
+})
+
+test('Antigravity 打开前原子替换日志，同轮读取新文件', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const transcript = await writeTranscript(directory, DESKTOP_ROOT + '/replace-before-open', [
+    response(1, at, { output_tokens: 20 })
+  ])
+  const replacement = transcript + '.next'
+  await fs.writeFile(replacement, JSON.stringify(response(2, at, { output_tokens: 71 })))
+  const before = await fs.stat(transcript)
+  let replaced = false
+  const restore = await mockTranscriptOpen(t, transcript, async () => {
+    if (!replaced) {
+      replaced = true
+      await fs.rename(replacement, transcript)
+    }
+  })
+  try {
+    assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 71)
+    assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 71)
+    assert.notEqual((await fs.stat(transcript)).ino, before.ino)
+  } finally {
+    restore()
+  }
+})
+
+test('Antigravity 读完旧边界后原子替换，不沿用旧代日志和缓存', async (t) => {
+  const { directory, now } = await fixture(t)
+  const at = now - SECOND_MS
+  const transcript = await writeTranscript(directory, DESKTOP_ROOT + '/replace-after-read', [
+    response(1, at, { output_tokens: 20 })
+  ])
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 20)
+  await fs.appendFile(transcript, '\n' + JSON.stringify(response(2, at, { output_tokens: 11 })))
+  const replacement = transcript + '.next'
+  await fs.writeFile(replacement, JSON.stringify(response(3, at, { output_tokens: 80 })))
+  const before = await fs.stat(transcript)
+  t.mock.timers.tick(AFTER_CACHE_MS)
+
+  let replaced = false
+  const restore = await mockTranscriptRead(t, transcript, async function* (read) {
+    yield* read()
+    if (!replaced) {
+      replaced = true
+      await fs.rename(replacement, transcript)
+    }
+  })
+  try {
+    assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 80)
+    assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 80)
+    assert.notEqual((await fs.stat(transcript)).ino, before.ino)
+  } finally {
+    restore()
+  }
+  await fs.appendFile(transcript, '\n' + JSON.stringify(response(4, at, { output_tokens: 7 })))
+  t.mock.timers.tick(AFTER_CACHE_MS)
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 87)
+  assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 87)
+})
+
+test('后台无需 Antigravity 时跳过日志，退出需求后释放排行和缓存', async (t) => {
+  const { directory, now } = await fixture(t)
+  await writeTranscript(directory, CLI_ROOT + '/released', [
+    response(1, now - SECOND_MS, { output_tokens: 21 })
+  ])
+  const starts = observeTranscriptReads(t)
+  const inactive = await warmAllAgentUsageTotals({ includeAntigravity: false })
+  assert.equal(inactive['1d'].antigravity, undefined)
+  assert.deepEqual(starts, [])
+  await warmAllAgentUsageTotals()
+  assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, 21)
+
+  expireUsageCache({ releaseAntigravity: true })
+  assert.equal(getCachedAgentTokenTotals()['1d'].antigravity, undefined)
+  await warmAllAgentUsageTotals({ includeAntigravity: false, recheckAntigravity: true })
+  assert.deepEqual(starts, [0])
+  assert.equal((await getTokenUsage('antigravity', '1d')).totals.total, 21)
+  assert.deepEqual(starts, [0, 0])
 })
 
 test('Antigravity 读取中断时保留明细和排行，恢复后普通刷新可重试', async (t) => {
@@ -363,6 +654,68 @@ test('切换工具后在途的旧扫描不能发布排行或供新明细复用',
   assert.equal(getCachedTokenTotals(), undefined)
   assert.equal((await newDetail).totals.total, 30)
   assert.equal((await warmAllAgentUsageTotals())['1d'].antigravity, 30)
+})
+
+test('释放后已排队的 Antigravity 重查不会重新填充缓存', { timeout: 6000 }, async (t) => {
+  const { directory, now } = await fixture(t)
+  const file = await writeTranscript(directory, CLI_ROOT + '/stale-queued-read', [
+    response(1, now - SECOND_MS, { output_tokens: 42 })
+  ])
+  await warmAllAgentUsageTotals({ includeAntigravity: false })
+  const initial = await fs.readFile(file)
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const restore = await mockTranscriptRead(t, file, async function* () {
+    started.resolve()
+    await finish.promise
+    yield initial
+  })
+  const detail = getTokenUsage('antigravity', '1d')
+  let queued
+  try {
+    await started.promise
+    queued = warmAllAgentUsageTotals({ recheckAntigravity: true })
+    await new Promise(setImmediate)
+    expireUsageCache({ releaseAntigravity: true })
+  } finally {
+    restore()
+    finish.resolve()
+  }
+  await detail
+  assert.equal(await queued, undefined)
+  const inactive = await warmAllAgentUsageTotals({ includeAntigravity: false })
+  assert.equal(inactive['1d'].antigravity, undefined)
+})
+
+test('跨日回拨时新请求不复用旧的 Antigravity 截止日期', { timeout: 6000 }, async (t) => {
+  const { directory, now } = await fixture(t)
+  const midnight = new Date(now).setHours(0, 0, 0, 0)
+  const oldest = new Date(midnight)
+  oldest.setDate(oldest.getDate() - 30)
+  oldest.setHours(12)
+  const file = await writeTranscript(directory, CLI_ROOT + '/clock-rescan', [
+    response(1, oldest.getTime(), { output_tokens: 42 })
+  ])
+  const initial = await fs.readFile(file)
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const restore = await mockTranscriptRead(t, file, async function* () {
+    started.resolve()
+    await finish.promise
+    yield initial
+  })
+  const first = getTokenUsage('antigravity', '30d')
+  let afterChange
+  try {
+    await started.promise
+    t.mock.timers.setTime(midnight - SECOND_MS)
+    afterChange = getTokenUsageRange('antigravity', oldest.getTime(), midnight)
+  } finally {
+    restore()
+    finish.resolve()
+  }
+  assert.equal((await first).totals.total, 42)
+  assert.equal((await afterChange).totals.total, 42)
 })
 
 test('OpenCode 库无法查询或未初始化时，Antigravity 仍计入 Token 排行', async (t) => {

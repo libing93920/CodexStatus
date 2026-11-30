@@ -19,6 +19,7 @@ import { isAdminDevice, isTeamAdmin } from './admin-device.ts'
 import type {
   AgentId,
   AntigravityGeminiQuota,
+  AntigravityGeminiQuotaWindow,
   AuthMode,
   BroadcastMessage,
   BroadcastSendResult,
@@ -1002,6 +1003,7 @@ export class LanService {
     const resolvedNickname =
       snapshot?.nickname ?? nickname ?? (snapshot ? '' : (existing?.nickname ?? ''))
     const now = new Date()
+    const quotaNowMs = this.geminiQuotaNowMs()
     const entry: PeerEntry = {
       id: peerId,
       nickname: resolvedNickname,
@@ -1015,7 +1017,7 @@ export class LanService {
       longWindow: snapshot ? snapshot.longWindow : existing?.longWindow,
       antigravityGeminiQuota: getActiveGeminiQuota(
         snapshot ? snapshot.antigravityGeminiQuota : existing?.antigravityGeminiQuota,
-        this.geminiQuotaNowMs()
+        quotaNowMs
       ),
       tokenUsage: snapshot ? snapshot.tokenUsage : existing?.tokenUsage,
       costUsage: snapshot ? snapshot.costUsage : existing?.costUsage,
@@ -1024,12 +1026,14 @@ export class LanService {
       updatedAt: now.toISOString()
     }
     this.peers.set(peerId, entry)
-    // 接收时间持续更新；相同业务数据不重复推表，连接与权限变化仍立即通知。
-    if (
-      forceNotify ||
-      !isDeepStrictEqual({ ...existing, updatedAt: undefined }, { ...entry, updatedAt: undefined })
-    )
+    if (forceNotify || shouldNotifyPeerSnapshot(existing, entry, quotaNowMs)) {
       this.emitPeersChange()
+    } else if (
+      getGeminiQuotaExpiry(existing?.antigravityGeminiQuota) !==
+      getGeminiQuotaExpiry(entry.antigravityGeminiQuota)
+    ) {
+      this.syncGeminiQuotaExpiryTimer()
+    }
   }
 
   private handleSocketClose(peerId: string): void {
@@ -1174,6 +1178,36 @@ function createGeminiQuotaClock(): () => number {
 
 function getGeminiQuotaExpiry(quota: AntigravityGeminiQuota | undefined): number {
   return Math.min(quota?.['5h']?.validUntilMs ?? Infinity, quota?.['7d']?.validUntilMs ?? Infinity)
+}
+
+function shouldNotifyPeerSnapshot(
+  previous: PeerEntry | undefined,
+  entry: PeerEntry,
+  nowMs: number
+): boolean {
+  if (!previous) return true
+  const previousQuota = previous.antigravityGeminiQuota
+  const quota = entry.antigravityGeminiQuota
+  // 已到期后恢复的窗口要重新通知，期间其他成员的更新可能已将它隐藏。
+  const renewed =
+    previousQuota !== quota &&
+    getGeminiQuotaExpiry(previousQuota) > nowMs &&
+    isSameOrExtendedWindow(previousQuota?.['5h'], quota?.['5h']) &&
+    isSameOrExtendedWindow(previousQuota?.['7d'], quota?.['7d'])
+  return !isDeepStrictEqual(
+    { ...previous, updatedAt: undefined },
+    { ...entry, updatedAt: undefined, antigravityGeminiQuota: renewed ? previousQuota : quota }
+  )
+}
+
+function isSameOrExtendedWindow(
+  previous: AntigravityGeminiQuotaWindow | undefined,
+  window: AntigravityGeminiQuotaWindow | undefined
+): boolean {
+  return (
+    previous?.remainingPercent === window?.remainingPercent &&
+    (previous?.validUntilMs ?? 0) <= (window?.validUntilMs ?? 0)
+  )
 }
 
 // 响应来源必须在公告中才优先使用，避免公告里的虚拟地址挡在物理地址之前。

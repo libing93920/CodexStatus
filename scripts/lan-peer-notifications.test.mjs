@@ -605,6 +605,74 @@ test('坏 Gemini 扩展不能污染额度，也不阻断 GPT 和 Token 更新', 
   }
 })
 
+test('Gemini 续期不重推榜单，短窗和长窗按新截止时间分别撤下', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-29T00:00:00Z') })
+  const fixture = setup(t)
+  const antigravityGeminiQuota = {
+    '5h': { remainingPercent: 0, validForMs: 100 },
+    '7d': { remainingPercent: 60, validForMs: 400 }
+  }
+  authenticate(fixture, { antigravityGeminiQuota })
+  const original = fixture.service.getPeers()[0]
+  const originalEntry = fixture.service.peers.get(PEER)
+
+  t.mock.timers.tick(50)
+  send(fixture, { type: 'snapshot', snapshot: snapshot(), antigravityGeminiQuota })
+  const renewed = fixture.service.getPeers()[0]
+  assert.notEqual(renewed.updatedAt, original.updatedAt)
+  assert.notEqual(fixture.service.peers.get(PEER), originalEntry)
+  assert.deepEqual(renewed.antigravityGeminiQuota, {
+    '5h': { remainingPercent: 0, validUntilMs: Date.now() + 100 },
+    '7d': { remainingPercent: 60, validUntilMs: Date.now() + 400 }
+  })
+  assert.equal(fixture.notifications.length, 1)
+
+  t.mock.timers.tick(99)
+  assert.equal(fixture.notifications.length, 1)
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota['5h'].remainingPercent, 0)
+  t.mock.timers.tick(1)
+  assert.equal(fixture.notifications.length, 2)
+  assert.deepEqual(fixture.notifications[1][0].antigravityGeminiQuota, {
+    '7d': renewed.antigravityGeminiQuota['7d']
+  })
+  t.mock.timers.tick(300)
+  assert.equal(fixture.notifications.length, 3)
+  assert.equal(fixture.notifications[2][0].antigravityGeminiQuota, undefined)
+  assert.equal(fixture.notifications[2][0].remainingPercent, original.remainingPercent)
+})
+
+test('Gemini 截止提前、已到期后恢复或同包业务字段变化仍通知', (t) => {
+  const start = Date.parse('2026-11-29T00:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const fixture = setup(t)
+  const wireQuota = (validForMs) => ({ '5h': { remainingPercent: 0, validForMs } })
+  authenticate(fixture, { antigravityGeminiQuota: wireQuota(120_000) })
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: snapshot(),
+    antigravityGeminiQuota: wireQuota(60_000)
+  })
+  assert.equal(fixture.notifications.length, 2)
+
+  t.mock.timers.setTime(start + 60_000)
+  assert.equal(fixture.service.getPeers()[0].antigravityGeminiQuota, undefined)
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: snapshot(),
+    antigravityGeminiQuota: wireQuota(120_000)
+  })
+  assert.equal(fixture.notifications.length, 3)
+  assert.equal(fixture.notifications[2][0].antigravityGeminiQuota['5h'].remainingPercent, 0)
+
+  send(fixture, {
+    type: 'snapshot',
+    snapshot: { ...snapshot(), tokenUsage: { '1d': 9 } },
+    antigravityGeminiQuota: wireQuota(130_000)
+  })
+  assert.equal(fixture.notifications.length, 4)
+  assert.deepEqual(fixture.notifications[3][0].tokenUsage, { '1d': 9 })
+})
+
 test('静默连接的 Gemini 短窗和长窗各自到期，GPT 与零额度语义保持', (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-29T00:00:00Z') })
   const fixture = setup(t)

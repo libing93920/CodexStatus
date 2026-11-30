@@ -294,8 +294,8 @@ if (!hasSingleInstanceLock) {
 } else {
   app.on('second-instance', () => {
     if (panelWindow && !panelWindow.isDestroyed()) {
-      panelWindow.show()
-      panelWindow.focus()
+      if (panelWindow.isVisible()) panelWindow.focus()
+      else openPanelWindow()
       return
     }
 
@@ -930,6 +930,9 @@ function registerIpcHandlers(): void {
         ...patch
       })
       const agentIdChanged = nextSettings.agentId !== previousAgentId
+      const includeAntigravity = shouldWarmAntigravityUsage(nextSettings)
+      const antigravityDemandChanged =
+        includeAntigravity !== shouldWarmAntigravityUsage(previousSettings)
 
       persistedState = {
         ...persistedState,
@@ -947,9 +950,11 @@ function registerIpcHandlers(): void {
       } else {
         queuePersistState()
       }
+      if (agentIdChanged || antigravityDemandChanged) {
+        expireUsageCache({ releaseAntigravity: !includeAntigravity })
+      }
       if (agentIdChanged) {
         agentSelectionRevision += 1
-        expireUsageCache()
         const agentId = nextSettings.agentId
         const nextSnapshot =
           agentId === 'codex' || agentId === 'antigravity'
@@ -985,6 +990,20 @@ function registerIpcHandlers(): void {
         syncLanService()
       } else {
         syncTeamActivity()
+      }
+
+      if (!agentIdChanged && antigravityDemandChanged) {
+        if (includeAntigravity) {
+          // 手动刷新模式入组时也要补齐排行榜的本机用量。
+          void warmAllAgentUsageTotals({ includeAntigravity: true })
+            .then((totals) => {
+              if (totals && shouldWarmAntigravityUsage(persistedState.settings))
+                syncTeamUsageTotals()
+            })
+            .catch((error: unknown) => logDiag('team usage warmup error=' + formatDiagError(error)))
+        } else {
+          syncTeamUsageTotals()
+        }
       }
 
       if (agentIdChanged) {
@@ -1823,6 +1842,12 @@ function buildTeamPeers(snapshot: UsageSnapshot): TeamPeer[] {
   return [selfPeer, ...lanService.getPeers()]
 }
 
+function shouldWarmAntigravityUsage(settings: Pick<AppSettings, 'agentId' | 'teamGroup'>): boolean {
+  if (settings.agentId === 'antigravity') return true
+  const identity = parseTeamIdentity(settings.teamGroup)
+  return identity.valid && Boolean(identity.group)
+}
+
 function syncTeamUsageTotals(): void {
   const totals = getCachedAgentTokenTotals()
   const self = currentSnapshot.teamPeers?.find((peer) => peer.isSelf)
@@ -2022,15 +2047,19 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
       // 预热 Token 和花费汇总，供本机排行榜与局域网同步读取。
       perfStart('refresh:warm')
       const usageTotals = await warmAllAgentUsageTotals({
+        includeAntigravity: shouldWarmAntigravityUsage(persistedState.settings),
         recheckAntigravity: options.recheckAntigravity
       })
       perfEnd('refresh:warm')
-      if (!usageTotals || !isCurrentAgent()) {
+      if (!isCurrentAgent()) {
         return
       }
       setCurrentSnapshot({
         ...collected,
-        tokenUsageUpdatedAt: new Date().toISOString(),
+        // 团队设置变化能作废用量采集，但同一工具的额度本次仍有效。
+        tokenUsageUpdatedAt: usageTotals
+          ? new Date().toISOString()
+          : currentSnapshot.tokenUsageUpdatedAt,
         teamPeers: buildTeamPeers(collected)
       })
       // 本机数据变化,广播给已连 peer
@@ -2471,8 +2500,8 @@ function normalizeShowPanelOptions(value: unknown): ShowPanelOptions {
   }
 }
 
-function openPanelWindow(view: PanelView): void {
-  currentPanelView = view
+function openPanelWindow(view?: PanelView): void {
+  if (view !== undefined) currentPanelView = view
   if (!panelWindow || panelWindow.isDestroyed()) {
     // 新窗口页面未加载,command 收不到;focusUpdate 留给 bootstrap 消费
     panelRevealPending = true
@@ -2489,12 +2518,16 @@ function openPanelWindow(view: PanelView): void {
     panelWindow.showInactive()
   }
 
-  panelWindow.webContents.send(CHANNELS.command, {
-    type: 'show-panel-view',
-    panelView: currentPanelView,
-    focusUpdate: consumeFocusUpdate(),
-    focusTarget: consumeFocusTarget()
-  } satisfies RendererCommandPayload)
+  const command: RendererCommandPayload =
+    view === undefined
+      ? { type: 'reveal-panel' }
+      : {
+          type: 'show-panel-view',
+          panelView: view,
+          focusUpdate: consumeFocusUpdate(),
+          focusTarget: consumeFocusTarget()
+        }
+  panelWindow.webContents.send(CHANNELS.command, command)
 
   // 隐藏窗口等目标页面完成绘制后由 panelReady 显示，避免旧页面先露一帧。
   if (isVisible) {

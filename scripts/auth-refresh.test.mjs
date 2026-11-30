@@ -9,6 +9,7 @@ import {
   getAntigravityGeminiQuota,
   getNextAntigravityQuotaExpiry
 } from '../src/main/services/antigravity-quota.ts'
+import { parseTeamIdentity } from '../src/shared/team-role.ts'
 
 const source = await readFile(new URL('../src/main/index.ts', import.meta.url), 'utf8')
 const parsed = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true)
@@ -114,8 +115,10 @@ function fixture() {
     syncLaunchAtLoginPreference: (settings) => settings,
     queuePersistState: () => undefined,
     expireUsageCache: () => undefined,
+    parseTeamIdentity,
     createEmptySnapshot: () => snapshot('none'),
     broadcastPreferences: () => undefined,
+    syncLanService: () => undefined,
     syncTeamActivity: () => undefined,
     createPreferencesPayload: () => ({ settings: runtime.persistedState.settings }),
     lanService: {
@@ -136,6 +139,7 @@ function fixture() {
     'clearAntigravityQuotaExpiryTimer',
     'expireCurrentAntigravityQuota',
     'buildTeamPeers',
+    'shouldWarmAntigravityUsage',
     'syncTeamUsageTotals',
     'getLanSnapshot',
     'isCodexQuotaSnapshot',
@@ -175,6 +179,81 @@ function snapshot(authMode, changes = {}) {
     ...changes
   }
 }
+
+test('状态刷新仅在选中 Antigravity 或入组时读取该工具用量', async () => {
+  const current = fixture()
+  const { runtime } = current
+  const requests = []
+  runtime.warmAllAgentUsageTotals = async ({ includeAntigravity }) => {
+    requests.push(includeAntigravity)
+    return {}
+  }
+  for (const [agentId, teamGroup, authMode] of [
+    ['codex', '', 'chatgpt'],
+    ['codex', 'GM', 'chatgpt'],
+    ['codex', 'team', 'chatgpt'],
+    ['antigravity', '', 'antigravity']
+  ]) {
+    runtime.persistedState.settings = { agentId, teamGroup }
+    const refreshed = runtime.refreshStatus()
+    current.pending.shift()(snapshot(authMode, { agentId }))
+    await refreshed
+  }
+  assert.deepEqual(requests, [false, false, true, true])
+})
+
+test('手动模式入组补齐 Antigravity 用量，离组后立即释放并刷新本机榜单', async () => {
+  const { runtime, lanSnapshots } = fixture()
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    refreshMode: 'manual',
+    island: { enabled: false }
+  }
+  let cachedTotals
+  const releases = []
+  runtime.expireUsageCache = ({ releaseAntigravity }) => {
+    releases.push(releaseAntigravity)
+    if (releaseAntigravity) cachedTotals = { '1d': { codex: 30 } }
+  }
+  runtime.getCachedAgentTokenTotals = () => cachedTotals
+  runtime.warmAllAgentUsageTotals = async ({ includeAntigravity }) => {
+    assert.equal(includeAntigravity, true)
+    cachedTotals = { '1d': { codex: 30, antigravity: 21 } }
+    return cachedTotals
+  }
+  await runtime.updateSettings(null, { teamGroup: 'team' })
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsageByAgent['1d'].antigravity, 21)
+  assert.equal(lanSnapshots.at(-1).tokenUsageByAgent['1d'].antigravity, 21)
+  await runtime.updateSettings(null, { teamGroup: '' })
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsageByAgent['1d'].antigravity, undefined)
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsageByAgent['1d'].codex, 30)
+  assert.deepEqual(releases, [false, true])
+})
+
+test('刷新期间离组只作废旧用量，本轮仍接受同一工具的额度', async () => {
+  const { runtime, pending } = fixture()
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    teamGroup: 'team',
+    refreshMode: 'manual',
+    island: { enabled: false }
+  }
+  runtime.currentSnapshot = snapshot('chatgpt', { tokenUsageUpdatedAt: 'previous-usage' })
+  const started = Promise.withResolvers()
+  const pendingUsage = Promise.withResolvers()
+  runtime.warmAllAgentUsageTotals = () => {
+    started.resolve()
+    return pendingUsage.promise
+  }
+  const refreshed = runtime.refreshStatus({ recheckAntigravity: true })
+  pending.shift()(snapshot('chatgpt', { generatedAt: 'latest-quota' }))
+  await started.promise
+  await runtime.updateSettings(null, { teamGroup: '' })
+  pendingUsage.resolve(undefined)
+  await refreshed
+  assert.equal(runtime.currentSnapshot.generatedAt, 'latest-quota')
+  assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, 'previous-usage')
+})
 
 test('凭据切换发生在刷新中时，完成旧任务后补刷一次且合并重复变更', async () => {
   const current = fixture()

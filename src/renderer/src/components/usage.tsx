@@ -306,20 +306,26 @@ export function UsageCard({
   locale,
   authMode,
   generatedAt,
-  showCost = true
+  showCost = true,
+  visible
 }: {
   locale: LocaleCode
   authMode: AuthMode
   generatedAt?: string
   showCost?: boolean
+  visible: boolean
 }): React.JSX.Element {
   const copy = COPY[locale]
   // 三个窗口一次性预取,切换按钮即时显示,避免每次切换重新拉取导致的闪烁
   const [usageByWindow, setUsageByWindow] = useState<
     Partial<Record<UsageWindow, TokenUsageOverview>>
   >({})
-  // API Key 模式真实账单花费(窗口维度)
-  const [spendByWindow, setSpendByWindow] = useState<Partial<Record<UsageWindow, SpendUsage>>>({})
+  // API Key 模式真实账单按快照归属，避免隐藏时的旧账单出现在揭幕帧。
+  const [spendResult, setSpendResult] = useState<{
+    generatedAt?: string
+    byWindow: Partial<Record<UsageWindow, SpendUsage>>
+  }>()
+  const canShowSpend = showCost && authMode === 'api'
   const [hoveredIndex, setHoveredIndex] = useState<number | undefined>(undefined)
   // 时间 tab 切换动效:复用页面 tab 切换的 Quick Snap,内容块错峰上浮
   const [windowMotionActive, setWindowMotionActive] = useState(false)
@@ -354,6 +360,7 @@ export function UsageCard({
   }>()
 
   useEffect(() => {
+    if (!visible) return
     let cancelled = false
     for (const w of ['1d', '7d', '30d'] as UsageWindow[]) {
       window.codexStatus
@@ -374,24 +381,29 @@ export function UsageCard({
     return () => {
       cancelled = true
     }
-  }, [generatedAt])
+  }, [visible, generatedAt])
 
   // API Key 模式:预取真实账单花费,账单不可用时 UI 回落 token 估算
   useEffect(() => {
-    // 快照刷新或登录方式切换后，旧账单不再代表当前状态。
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setSpendByWindow({})
-    if (!showCost || authMode !== 'api') {
+    if (!canShowSpend) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setSpendResult(undefined)
       return
     }
+    if (!visible) return
     let cancelled = false
     for (const w of ['1d', '7d', '30d'] as UsageWindow[]) {
       window.codexStatus
         .getSpendUsage(w)
         .then((result) => {
-          if (!cancelled) {
-            setSpendByWindow((prev) => ({ ...prev, [w]: result }))
-          }
+          if (cancelled) return
+          setSpendResult((previous) => ({
+            generatedAt,
+            byWindow: {
+              ...(previous?.generatedAt === generatedAt ? previous?.byWindow : undefined),
+              [w]: result
+            }
+          }))
         })
         .catch(() => {
           // 忽略:账单失败保持空,回落估算
@@ -400,10 +412,10 @@ export function UsageCard({
     return () => {
       cancelled = true
     }
-  }, [authMode, generatedAt, showCost])
+  }, [canShowSpend, generatedAt, visible])
 
   useEffect(() => {
-    if (!customRange) return
+    if (!visible || !customRange) return
     let cancelled = false
     window.codexStatus
       .getTokenUsageRange(customRange.startMs, customRange.endMs)
@@ -422,7 +434,7 @@ export function UsageCard({
     return () => {
       cancelled = true
     }
-  }, [customRange, generatedAt])
+  }, [customRange, generatedAt, visible])
 
   const isCustom = customRange !== undefined
   const customStartMs = customRange?.startMs
@@ -443,7 +455,10 @@ export function UsageCard({
     days.reduce((max, day) => Math.max(max, day.input + day.output), 0)
   )
   // API Key 模式:真实账单可用时用账单金额替代 token 估算
-  const spend = showCost && authMode === 'api' ? spendByWindow[presetWindow] : undefined
+  const spend =
+    canShowSpend && spendResult?.generatedAt === generatedAt
+      ? spendResult?.byWindow[presetWindow]
+      : undefined
   const spendMap =
     spend?.available === true ? new Map(spend.days.map((d) => [d.date, d.cost])) : undefined
   const costIsReal = spendMap !== undefined
