@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import App from '../../src/renderer/src/App'
+import CapsuleHover from '../../src/renderer/src/CapsuleHover'
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WINDOW_PREFERENCES,
@@ -11,10 +12,13 @@ import { formatAbsoluteDate, formatCountdownShort } from '../../src/renderer/src
 import { useDisplayClock } from '../../src/renderer/src/useDisplayClock'
 
 const params = new URLSearchParams(location.search)
+const role = params.get('role') ?? 'panel'
+const collectedSnapshot = JSON.parse(params.get('snapshot') ?? 'null')
 const root = createRoot(document.getElementById('root'))
 const listeners = new Map()
 const pendingVisibilityQueries = []
 const deliveries = new Map()
+const capsuleHoverRequests = []
 const counts = { visibilityQueries: 0, panelReady: 0, settingsWrites: 0, tokenUsageReads: 0 }
 let visible = false
 let now = 1_800_000_000_000
@@ -53,6 +57,7 @@ function emit(name, value) {
 }
 
 function makeSnapshot() {
+  if (collectedSnapshot) return collectedSnapshot
   const snapshot = {
     ...createEmptySnapshot(),
     authMode: 'chatgpt',
@@ -77,11 +82,19 @@ function makeSnapshot() {
 
 window.codexStatus = {
   bootstrap: async () => ({
-    settings: { ...DEFAULT_SETTINGS, locale: 'en-US', activityEnabled: false },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      locale: 'en-US',
+      activityEnabled: false,
+      ...(collectedSnapshot && {
+        agentId: collectedSnapshot.agentId,
+        capsuleMinimalMode: role === 'capsule'
+      })
+    },
     teamAdminAllowed: false,
     window: { ...DEFAULT_WINDOW_PREFERENCES },
     snapshot: makeSnapshot(),
-    role: params.get('role') ?? 'panel',
+    role,
     panelView: 'details',
     version: 'test',
     announcement: null,
@@ -130,7 +143,9 @@ window.codexStatus = {
   sendBroadcast: async () => ({ ok: true }),
   setCapsuleSize: async () => {},
   setCapsuleMinimal: async () => {},
-  setCapsuleHoverVisible: async () => {},
+  setCapsuleHoverVisible: async (visible) => {
+    capsuleHoverRequests.push(visible)
+  },
   notifyCapsuleHoverReady: async () => {},
   showPanel: async () => {},
   downloadUpdate: async () => {},
@@ -152,7 +167,7 @@ function ClockProbe() {
 function render() {
   root.render(
     <>
-      <App />
+      {role === 'hover' ? <CapsuleHover /> : <App />}
       {params.get('probe') === 'true' ? <ClockProbe /> : null}
     </>
   )
@@ -160,6 +175,7 @@ function render() {
 
 window.memoryFixture = {
   counts,
+  capsuleHoverRequests,
   render,
   now: () => now,
   setNow: (value) => {

@@ -24,8 +24,10 @@ const GEMINI_QUOTA_LABEL =
 const THIRD_PARTY_QUOTA_LABEL = /claude|sonnet|opus|gpt|openai/
 const THIRD_PARTY_WINDOW_PREFIX = '3p-'
 const WINDOW_LABEL_FIELDS = ['window', 'windowType', 'period', 'displayName', 'display_name', 'id']
-const WEEKLY_WINDOW_LABELS = new Set(['week', 'weekly', '7d', '周', 'gemini-weekly'])
-const FIVE_HOUR_WINDOW_LABELS = new Set(['5h', 'five_hour', 'session', 'gemini-5h'])
+const GEMINI_WEEKLY_WINDOW = 'gemini-weekly'
+const GEMINI_FIVE_HOUR_WINDOW = 'gemini-5h'
+const WEEKLY_WINDOW_LABELS = new Set(['week', 'weekly', '7d', '周', GEMINI_WEEKLY_WINDOW])
+const FIVE_HOUR_WINDOW_LABELS = new Set(['5h', 'five_hour', 'session', GEMINI_FIVE_HOUR_WINDOW])
 const WINDOW_LENGTH_DECIMAL = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
 const FIVE_HOUR_MINUTES = 300
 const WEEKLY_MINUTES = 10080
@@ -121,7 +123,7 @@ export async function collectAntigravityUsageSnapshot(
   }
 
   const parsed = parseAntigravityQuotaPayload(payload, { now, observedAt })
-  if (!parsed || parsed.rateLimits.length === 0) {
+  if (!parsed) {
     return buildAntigravityErrorSnapshot(
       now,
       filePath,
@@ -140,7 +142,7 @@ export async function collectAntigravityUsageSnapshot(
   const snapshot = expireAntigravityQuotaSnapshot(
     {
       agentId: 'antigravity',
-      available: !parsed.allExpired,
+      available: parsed.rateLimits.length > 0 && !parsed.allExpired,
       isRefreshing: false,
       canRefresh: true,
       authMode: 'antigravity',
@@ -199,7 +201,7 @@ function getGeminiQuotaWindow(
   windowMinutes: number,
   nowMs: number
 ): AntigravityGeminiQuotaWindow | undefined {
-  // 仅有 Gemini 时，展示标签可以是 5h 或 7d。窗口 ID 始终包含模型组。
+  // 窗口 ID 保留准确周期，展示标签可能经过取整。
   const id = getBucketId(GEMINI_GROUP_NAME, windowMinutes)
   const window = snapshot.rateLimits.find((entry) => entry.id === id)
   if (window?.remainingPercent === undefined) return undefined
@@ -217,11 +219,12 @@ function getGeminiQuotaWindow(
 }
 
 export function getNextAntigravityQuotaExpiry(snapshot: UsageSnapshot): number | undefined {
-  if (snapshot.agentId !== 'antigravity' || !snapshot.available) return undefined
-  let earliest = Infinity
+  if (snapshot.agentId !== 'antigravity') return undefined
+  // Gemini 窗口可以为空或全部先于同步截止时间重置。
+  let earliest = snapshot.antigravityFreshUntilMs ?? Infinity
   for (const window of snapshot.rateLimits) {
     if (window.remainingPercent !== undefined) {
-      earliest = Math.min(earliest, getWindowExpiry(window, snapshot.antigravityFreshUntilMs))
+      earliest = Math.min(earliest, getWindowExpiry(window))
     }
   }
   return Number.isFinite(earliest) ? earliest : undefined
@@ -251,6 +254,7 @@ export function expireAntigravityQuotaSnapshot(
     : getResetExpiryIssue(expiredCount, rateLimits.length)
   return {
     ...snapshot,
+    antigravityFreshUntilMs: syncExpired ? undefined : snapshot.antigravityFreshUntilMs,
     available: expiredCount < rateLimits.length,
     rateLimits,
     officialIssue: issue,
@@ -349,12 +353,11 @@ export function parseAntigravityQuotaPayload(
     for (const groupEntry of groups) {
       const group = getRecord(groupEntry)
       if (!group) continue
-      const groupName = normalizeGroupName(
+      const groupLabel =
         getString(group.label) ??
-          getString(group.name) ??
-          getString(group.displayName) ??
-          getString(group.id)
-      )
+        getString(group.name) ??
+        getString(group.displayName) ??
+        getString(group.id)
       const groupBuckets =
         (Array.isArray(group.buckets) ? group.buckets : undefined) ??
         (Array.isArray(group.quotaBuckets) ? group.quotaBuckets : undefined) ??
@@ -362,7 +365,7 @@ export function parseAntigravityQuotaPayload(
       if (!groupBuckets) continue
 
       for (const bucketEntry of groupBuckets) {
-        const parsed = parseBucketRecord(getRecord(bucketEntry), groupName, now, observedAt)
+        const parsed = parseBucketRecord(getRecord(bucketEntry), groupLabel, now, observedAt)
         if (parsed) buckets.push(parsed)
       }
     }
@@ -380,8 +383,7 @@ export function parseAntigravityQuotaPayload(
           getString(config.label) ??
           getString(getRecord(config.modelOrAlias)?.model) ??
           getString(config.model)
-        const groupName = inferModelFamily(rawModelName)
-        const parsed = parseBucketRecord(quotaInfo, groupName, now, observedAt)
+        const parsed = parseBucketRecord(quotaInfo, rawModelName, now, observedAt)
         if (parsed) buckets.push(parsed)
       }
     }
@@ -395,10 +397,9 @@ export function parseAntigravityQuotaPayload(
     if (flatBuckets) {
       for (const bucketEntry of flatBuckets) {
         const rec = getRecord(bucketEntry)
-        const groupName = normalizeGroupName(
+        const groupLabel =
           getString(rec?.group) ?? getString(rec?.modelFamily) ?? getString(rec?.label)
-        )
-        const parsed = parseBucketRecord(rec, groupName, now, observedAt)
+        const parsed = parseBucketRecord(rec, groupLabel, now, observedAt)
         if (parsed) buckets.push(parsed)
       }
     }
@@ -408,104 +409,50 @@ export function parseAntigravityQuotaPayload(
     return undefined
   }
 
-  // 同模型组同周期去重；周期缺失时保留独立的额度窗口。
-  const deduped = new Map<string, ParsedBucket>()
-  for (const bucket of buckets) {
-    const key = bucket.id
-    const prev = deduped.get(key)
-    if (!prev) {
-      deduped.set(key, bucket)
-      continue
-    }
-    if (prev.expired && !bucket.expired) {
-      deduped.set(key, bucket)
-      continue
-    }
-    if (
-      !bucket.expired &&
-      bucket.remainingPercent !== undefined &&
-      (prev.remainingPercent === undefined || bucket.remainingPercent < prev.remainingPercent)
-    ) {
-      deduped.set(key, bucket)
-    }
-  }
-
-  // 若存在未识别组名(default)的桶，且与已识别模型组同周期同剩余同重置时间，则合并避免重复展示
-  const namedBuckets = Array.from(deduped.values()).filter((b) => b.groupName !== undefined)
-  for (const [key, bucket] of deduped.entries()) {
-    if (bucket.groupName !== undefined) continue
-    const duplicated = namedBuckets.some(
-      (named) =>
-        named.windowMinutes === bucket.windowMinutes &&
-        named.remainingPercent === bucket.remainingPercent &&
-        named.resetsAtMs === bucket.resetsAtMs
-    )
-    if (duplicated) {
-      deduped.delete(key)
-    }
-  }
-
-  const uniqueBuckets = Array.from(deduped.values())
-  const distinctGroups = new Set(uniqueBuckets.map((b) => b.groupName ?? 'default'))
-  const showGroupPrefix = distinctGroups.size > 1
-
-  // 排序：按模型组归类（Gemini 在前，Claude/GPT 在后），同组内 5h 在前、7d 在后，适配详情页 2×2 对齐展示
-  const groupOrder = (name: string | undefined): number => {
-    if (name === GEMINI_GROUP_NAME) return 0
-    if (name === THIRD_PARTY_GROUP_NAME) return 1
-    return 2
-  }
-  uniqueBuckets.sort((left, right) => {
-    const leftGroup = groupOrder(left.groupName)
-    const rightGroup = groupOrder(right.groupName)
-    if (leftGroup !== rightGroup) {
-      return leftGroup - rightGroup
-    }
-    if ((left.groupName ?? '') !== (right.groupName ?? '')) {
-      return (left.groupName ?? '').localeCompare(right.groupName ?? '')
-    }
-    const leftMinutes = left.windowMinutes ?? Infinity
-    const rightMinutes = right.windowMinutes ?? Infinity
-    if (leftMinutes !== rightMinutes) {
-      return leftMinutes - rightMinutes
-    }
-    if (left.expired !== right.expired) {
-      return Number(left.expired) - Number(right.expired)
-    }
-    const leftVal = left.remainingPercent ?? Infinity
-    const rightVal = right.remainingPercent ?? Infinity
-    if (leftVal !== rightVal) {
-      return leftVal - rightVal
-    }
-    return left.id.localeCompare(right.id)
-  })
-
-  const expiredCount = uniqueBuckets.filter((b) => b.expired).length
-  const rateLimits: RateLimitWindowSnapshot[] = uniqueBuckets.map((bucket) => {
-    const windowTag = resolveWindowLabel(bucket.groupName ?? 'Antigravity', bucket.windowMinutes)
-    const label =
-      showGroupPrefix && bucket.groupName && bucket.windowMinutes !== undefined
-        ? `${bucket.groupName} ${windowTag}`
-        : windowTag
-    return {
-      id: bucket.id,
-      label,
-      windowMinutes: bucket.windowMinutes,
-      usedPercent: bucket.usedPercent,
-      remainingPercent: bucket.remainingPercent,
-      resetsAt:
-        bucket.resetsAtMs !== undefined ? new Date(bucket.resetsAtMs).toISOString() : undefined,
-      resetsInSeconds: bucket.resetsInSeconds,
-      observedAt: observedAt.toISOString()
-    }
-  })
+  const geminiBuckets = selectGeminiBuckets(buckets)
+  const expiredCount = geminiBuckets.filter((bucket) => bucket.expired).length
+  const rateLimits: RateLimitWindowSnapshot[] = geminiBuckets.map((bucket) => ({
+    id: bucket.id,
+    label: resolveWindowLabel(GEMINI_GROUP_NAME, bucket.windowMinutes),
+    windowMinutes: bucket.windowMinutes,
+    usedPercent: bucket.usedPercent,
+    remainingPercent: bucket.remainingPercent,
+    resetsAt:
+      bucket.resetsAtMs !== undefined ? new Date(bucket.resetsAtMs).toISOString() : undefined,
+    resetsInSeconds: bucket.resetsInSeconds,
+    observedAt: observedAt.toISOString()
+  }))
 
   return {
     rateLimits,
     expiredCount,
     hasExpired: expiredCount > 0,
-    allExpired: expiredCount === rateLimits.length
+    allExpired: expiredCount > 0 && expiredCount === rateLimits.length
   }
+}
+
+function selectGeminiBuckets(buckets: ParsedBucket[]): ParsedBucket[] {
+  const byId = new Map<string, ParsedBucket>()
+  for (const bucket of buckets) {
+    if (bucket.groupName !== GEMINI_GROUP_NAME) continue
+    // 同一窗口只保留有效的最低余额。过期窗口没有百分比，0% 则表示已用尽。
+    const previous = byId.get(bucket.id)
+    if (
+      !previous ||
+      (bucket.remainingPercent ?? Infinity) < (previous.remainingPercent ?? Infinity)
+    ) {
+      byId.set(bucket.id, bucket)
+    }
+  }
+  return Array.from(byId.values()).sort((left, right) => {
+    const leftMinutes = left.windowMinutes ?? Infinity
+    const rightMinutes = right.windowMinutes ?? Infinity
+    if (leftMinutes !== rightMinutes) return leftMinutes - rightMinutes
+    const leftRemaining = left.remainingPercent ?? Infinity
+    const rightRemaining = right.remainingPercent ?? Infinity
+    if (leftRemaining !== rightRemaining) return leftRemaining - rightRemaining
+    return left.id.localeCompare(right.id)
+  })
 }
 
 function findGroupsArray(root: Record<string, unknown>, depth = 0): unknown[] | undefined {
@@ -538,7 +485,7 @@ function findClientModelConfigs(root: Record<string, unknown>): unknown[] | unde
 
 function parseBucketRecord(
   record: Record<string, unknown> | undefined,
-  groupName: string | undefined,
+  groupLabel: string | undefined,
   now: Date,
   observedAt: Date
 ): ParsedBucket | undefined {
@@ -569,10 +516,7 @@ function parseBucketRecord(
       : undefined
 
   const windowLabels = WINDOW_LABEL_FIELDS.map((field) => getString(record[field])?.toLowerCase())
-  // 周期解析有字段优先级，三方窗口归属需要检查每个标识字段。
-  const windowGroupName = windowLabels.some((label) => label?.startsWith(THIRD_PARTY_WINDOW_PREFIX))
-    ? THIRD_PARTY_GROUP_NAME
-    : groupName
+  const windowGroupName = resolveBucketGroup(groupLabel, windowLabels)
   const windowMinutes = resolveWindowMinutes(record, windowLabels.find(Boolean))
   const windowId = windowMinutes ?? `unknown:${getString(record.id) ?? resolvedResetsAtMs ?? ''}`
 
@@ -667,19 +611,22 @@ function validateDateTimestamp(timestamp: number | undefined): number | undefine
     : undefined
 }
 
-function normalizeGroupName(raw: string | undefined): string | undefined {
-  if (!raw) return undefined
-  const family = inferModelFamily(raw)
-  if (family) return family
-  const cleaned = raw.trim()
-  return cleaned.length > 0 ? cleaned.slice(0, 16) : undefined
-}
-
-function inferModelFamily(raw: string | undefined): string | undefined {
-  if (!raw) return undefined
-  const lower = raw.trim().toLowerCase()
+function resolveBucketGroup(
+  groupLabel: string | undefined,
+  windowLabels: (string | undefined)[]
+): string | undefined {
+  // 三方标识优先于父组。缺少父组时，只有明确的 Gemini 窗口标识能确认归属。
+  if (windowLabels.some((label) => label?.startsWith(THIRD_PARTY_WINDOW_PREFIX)))
+    return THIRD_PARTY_GROUP_NAME
+  if (!groupLabel) {
+    return windowLabels.some(
+      (label) => label === GEMINI_FIVE_HOUR_WINDOW || label === GEMINI_WEEKLY_WINDOW
+    )
+      ? GEMINI_GROUP_NAME
+      : undefined
+  }
+  const lower = groupLabel.toLowerCase()
   if (GEMINI_QUOTA_LABEL.test(lower)) return GEMINI_GROUP_NAME
-  // 混合标签保留原名，避免同周期去重时覆盖已确认的额度池。
   // Antigravity 桌面端 Claude 与 GPT 共用同一套三方模型额度池
   if (!/\bgemini\b/.test(lower) && THIRD_PARTY_QUOTA_LABEL.test(lower)) {
     return THIRD_PARTY_GROUP_NAME

@@ -26,7 +26,7 @@ function findHoverWindow(
     )
   }
 
-  // 同周期可能有多个模型组，取有效剩余额度最低的一组。
+  // 快照已筛选 Gemini，悬停只匹配明确的 5h 和 7d 周期。
   let lowest: RateLimitWindowSnapshot | undefined
   for (const window of snapshot.rateLimits) {
     if (window.windowMinutes !== windowMinutes) continue

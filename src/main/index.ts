@@ -1588,6 +1588,7 @@ function buildCapsuleContextMenuTemplate(): MenuItemConstructorOptions[] {
 }
 
 function buildTrayTooltip(): string {
+  const agentName = currentSnapshot.agentId === 'antigravity' ? 'Antigravity' : 'Codex'
   const windowTexts = currentSnapshot.rateLimits.map(formatTrayWindowText)
   const suffix = currentSnapshot.isRefreshing
     ? persistedState.settings.locale === 'en-US'
@@ -1597,11 +1598,11 @@ function buildTrayTooltip(): string {
 
   if (windowTexts.length === 0) {
     return persistedState.settings.locale === 'en-US'
-      ? `Codex status unavailable${suffix}`
-      : `Codex 暂无额度数据${suffix}`
+      ? `${agentName} status unavailable${suffix}`
+      : `${agentName} 暂无额度数据${suffix}`
   }
 
-  return `${['Codex', ...windowTexts].join('  ')}${suffix}`
+  return `${[agentName, ...windowTexts].join('  ')}${suffix}`
 }
 
 function formatTrayWindowText(windowState: UsageSnapshot['rateLimits'][number]): string {

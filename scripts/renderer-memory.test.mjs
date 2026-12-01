@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { app, BrowserWindow } from 'electron'
 import { build } from 'esbuild'
+import { collectAntigravityUsageSnapshot } from '../src/main/services/antigravity-quota.ts'
+import { setDiagDirectory } from '../src/main/services/diag-log.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 assert.ok(process.env.PI_SCRATCH_DIR, 'Run through run-with-test-scratch.mjs')
@@ -28,6 +30,7 @@ async function createFixture(query) {
     platform: 'browser',
     format: 'iife',
     jsx: 'automatic',
+    loader: { '.css': 'empty' },
     define: { 'process.env.NODE_ENV': '"production"' }
   })
   await writeFile(join(directory, 'fixture.js'), bundle.outputFiles[0].text)
@@ -43,17 +46,120 @@ async function createFixture(query) {
     webPreferences: { offscreen: true, backgroundThrottling: false }
   })
   await window.loadURL(`${pathToFileURL(join(directory, 'fixture.html')).href}?${query}`)
-  await waitFor("document.querySelector('.app-shell')")
+  if (new URLSearchParams(query).get('role') === 'hover') {
+    await waitFor('Boolean(window.memoryFixture)')
+  } else {
+    await waitFor("document.querySelector('.app-shell')")
+  }
 }
 
 const evaluate = (expression) => window.webContents.executeJavaScript(expression, true)
 
-async function waitFor(expression) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function waitFor(expression, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (await evaluate(expression)) return
     await delay(20)
   }
   throw new Error(`Timed out waiting for ${expression}`)
+}
+
+async function collectQuotaFixtures() {
+  const now = new Date('2027-01-15T08:00:00.000Z')
+  const filePath = join(directory, 'antigravity-quota.json')
+  setDiagDirectory(directory)
+  const group = (label, shortRemaining, longRemaining) => ({
+    label,
+    buckets: [
+      { window: '5h', remainingPercent: shortRemaining, resetsInSeconds: 3600 },
+      { window: '7d', remainingPercent: longRemaining, resetsInSeconds: 172800 }
+    ]
+  })
+  const thirdParty = group('Claude/GPT', 5, 10)
+  const collect = async (groups) => {
+    await writeFile(filePath, JSON.stringify({ fetchedAt: now.toISOString(), payload: { groups } }))
+    return collectAntigravityUsageSnapshot({ filePath, now: () => now })
+  }
+  return {
+    mixed: await collect([thirdParty, group('Gemini', 50, 40)]),
+    empty: await collect([thirdParty]),
+    exhausted: await collect([thirdParty, group('Gemini', 0, 40)]),
+    unknownCycles: await collect([
+      {
+        label: 'Gemini',
+        // 保持窗口数量相同，验证悬停会响应周期变化。
+        buckets: [
+          { id: 'unlabeled-a', remainingPercent: 35, resetsInSeconds: 3600 },
+          { id: 'unlabeled-b', remainingPercent: 70, resetsInSeconds: 7200 }
+        ]
+      }
+    ])
+  }
+}
+
+async function assertQuotaRows(row, label, value) {
+  await waitFor(`document.querySelector('${row}')`)
+  assert.deepEqual(
+    await evaluate(`Array.from(document.querySelectorAll('${row}'), (node) => [
+      node.querySelector('${label}').textContent,
+      node.querySelector('${value}').textContent
+    ])`),
+    [
+      ['5h', '50%'],
+      ['7d', '40%']
+    ]
+  )
+}
+
+async function runAntigravityQuotaDisplays() {
+  const { mixed, empty, exhausted, unknownCycles } = await collectQuotaFixtures()
+  const snapshot = encodeURIComponent(JSON.stringify(mixed))
+
+  await createFixture(`role=panel&snapshot=${snapshot}`)
+  await assertQuotaRows('.quota-card', '.quota-card__label', '.quota-card__value')
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(empty)})`)
+  await waitFor("document.querySelector('.panel').textContent.includes('No Gemini quota')")
+  assert.equal(await evaluate("document.querySelectorAll('.quota-card').length"), 0)
+  window.destroy()
+
+  await createFixture(`role=hover&snapshot=${snapshot}`)
+  await assertQuotaRows('.quota-hover__group', '.team-row__tooltip-label', '.quota-hover__value')
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(unknownCycles)})`)
+  await waitFor("!document.querySelector('.quota-hover__group')")
+  window.destroy()
+
+  await createFixture(`role=capsule&snapshot=${snapshot}`)
+  const fullPercent = "document.querySelector('.capsule__percent')?.textContent"
+  const minimalPercent = "document.querySelector('.capsule__minimal-value')?.textContent"
+  await waitFor(fullPercent)
+  assert.equal(await evaluate(fullPercent), '40%')
+  assert.equal(await evaluate("document.querySelector('.capsule__pick').textContent"), '7d')
+  await waitFor(minimalPercent, 250)
+  assert.equal(await evaluate(minimalPercent), '40%')
+
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(exhausted)})`)
+  await waitFor(`${minimalPercent} === '0%'`)
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(empty)})`)
+  await waitFor(`${minimalPercent} === '--'`)
+  await verifyCapsuleHoverCloses(mixed, unknownCycles)
+  window.destroy()
+  window = undefined
+  console.log('PASS Antigravity sidecar quotas reach the details, hover, full and minimal capsule')
+}
+
+async function verifyCapsuleHoverCloses(mixed, unknownCycles) {
+  const hoverVisible = 'memoryFixture.capsuleHoverRequests.at(-1)'
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(mixed)})`)
+  await evaluate(`document.querySelector('.capsule').dispatchEvent(
+    new PointerEvent('pointerover', { bubbles: true })
+  )`)
+  await waitFor(`${hoverVisible} === true`)
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(unknownCycles)})`)
+  await waitFor(`${hoverVisible} === false`)
+  assert.equal(await evaluate("document.querySelector('.capsule__percent').textContent"), '35%')
+  assert.equal(await evaluate("Boolean(document.querySelector('.capsule__pick'))"), false)
+  // 等待超过悬停延迟，确保无周期可展示时不会再次打开。
+  await delay(400)
+  assert.equal(await evaluate(hoverVisible), false)
 }
 
 async function runCapsuleTicks() {
@@ -275,6 +381,7 @@ async function runTimezoneFormats() {
 }
 
 async function run() {
+  await runAntigravityQuotaDisplays()
   await runCapsuleTicks()
   await runPanelTicksAndVisibility()
   await runDeferredVisibilityRace()

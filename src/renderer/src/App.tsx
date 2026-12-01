@@ -106,6 +106,10 @@ interface AntigravityInstallState {
   error?: string
 }
 
+function isCapsuleQuotaPeriod(minutes: number | undefined): boolean {
+  return minutes === FIVE_HOUR_QUOTA_MINUTES || minutes === WEEKLY_QUOTA_MINUTES
+}
+
 function resolveAntigravitySidecarNotice(
   snapshot: UsageSnapshot,
   locale: LocaleCode,
@@ -115,9 +119,13 @@ function resolveAntigravitySidecarNotice(
   if (install.pending) return { value: chinese ? '安装中' : 'Installing', showRetry: true }
 
   const sidecar = snapshot.antigravitySidecar
-  const installError = sidecar?.error ?? (snapshot.available ? undefined : install.error)
+  const issue = snapshot.officialIssue ?? snapshot.issues[0]
+  const noGeminiQuota =
+    snapshot.rateLimitSource === 'local' && snapshot.rateLimits.length === 0 && !issue
+  const synced = snapshot.available || noGeminiQuota
+  const installError = sidecar?.error ?? (synced ? undefined : install.error)
   const nodeHint =
-    !snapshot.available && sidecar?.nodeOnPath === false
+    !synced && sidecar?.nodeOnPath === false
       ? chinese
         ? 'Antigravity 运行 Sidecar 需要 Node.js，请检查其 PATH。'
         : 'Antigravity needs Node.js on its PATH to run the Sidecar.'
@@ -136,7 +144,7 @@ function resolveAntigravitySidecarNotice(
     }
   }
 
-  const issue = snapshot.officialIssue ?? snapshot.issues[0]
+  if (noGeminiQuota) return { value: chinese ? '暂无 Gemini 额度' : 'No Gemini quota' }
   if (!issue && !nodeHint && (snapshot.available || !sidecar)) return undefined
   return {
     value:
@@ -577,7 +585,6 @@ function App(): React.JSX.Element {
                 : w.label
         : w.label
   }))
-  // 所有窗口都用 QuotaCard 展示(5h+7d);胶囊百分比+进度条优先取短窗口,无短窗口则取长窗口兜底
   const cardWindows = rateLimitWindows
   const cardWindowCount = cardWindows.length
   // 胶囊:主指标取"剩余最少的窗口"(瓶颈),两窗口任一耗尽即代表不能用;无有效数据回退短窗口
@@ -591,10 +598,11 @@ function App(): React.JSX.Element {
       : rateLimitWindows[0]
   // Antigravity 只有明确的 5h 或 7d 窗口才使用胶囊周期标签。
   const selectedWindowMinutes = displayedRateLimit?.windowMinutes
-  const hasCapsuleWindowBadge =
-    !isAntigravity ||
-    selectedWindowMinutes === FIVE_HOUR_QUOTA_MINUTES ||
-    selectedWindowMinutes === WEEKLY_QUOTA_MINUTES
+  const hasCapsuleWindowBadge = !isAntigravity || isCapsuleQuotaPeriod(selectedWindowMinutes)
+  const hasHoverQuota =
+    snapshot.agentId === 'antigravity'
+      ? rateLimitWindows.some((window) => isCapsuleQuotaPeriod(window.windowMinutes))
+      : rateLimitWindows.length > 0
   const capsuleWindowBadge =
     !isApiMode && displayedRateLimit && hasCapsuleWindowBadge
       ? (selectedWindowMinutes ?? 0) >= 1440
@@ -1005,12 +1013,7 @@ function App(): React.JSX.Element {
 
   useEffect(() => {
     if (!ready || windowRole !== 'capsule') return
-    if (
-      !pointerInsideCapsule ||
-      capsulePointerActive ||
-      isApiMode ||
-      rateLimitWindows.length === 0
-    ) {
+    if (!pointerInsideCapsule || capsulePointerActive || isApiMode || !hasHoverQuota) {
       void window.codexStatus.setCapsuleHoverVisible(false)
       return
     }
@@ -1021,14 +1024,7 @@ function App(): React.JSX.Element {
       window.clearTimeout(timer)
       void window.codexStatus.setCapsuleHoverVisible(false)
     }
-  }, [
-    ready,
-    windowRole,
-    pointerInsideCapsule,
-    capsulePointerActive,
-    isApiMode,
-    rateLimitWindows.length
-  ])
+  }, [ready, windowRole, pointerInsideCapsule, capsulePointerActive, isApiMode, hasHoverQuota])
 
   useEffect(() => {
     if (capsuleMessage === null) return
