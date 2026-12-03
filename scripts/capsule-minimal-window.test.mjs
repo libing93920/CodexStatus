@@ -36,6 +36,7 @@ async function inspectMinimalWindows(window) {
       const range = document.createRange();
       range.selectNodeContents(value);
       const textRect = range.getBoundingClientRect();
+      const ballRect = ball.getBoundingClientRect();
       const capsuleStyle = getComputedStyle(capsule);
       const ballStyle = getComputedStyle(ball);
       const badgeStyle = getComputedStyle(capsule, '::after');
@@ -69,6 +70,8 @@ async function inspectMinimalWindows(window) {
           height: ringSvg.getBoundingClientRect().height
         } : undefined,
         text: {
+          centerX: ballRect.x + ballRect.width / 2,
+          centerY: ballRect.y + ballRect.height / 2,
           value: value.textContent,
           width: textRect.width,
           height: textRect.height,
@@ -95,6 +98,58 @@ async function inspectMinimalWindows(window) {
       };
     });
   })()`)
+}
+
+async function measureTextInk(window, samples) {
+  const web = window.webContents
+  const visible = await web.capturePage()
+  const hiddenStyle = await web.insertCSS(
+    '.capsule__minimal-value { visibility: hidden !important }'
+  )
+  const nextPaint = () =>
+    web.executeJavaScript(
+      'new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))'
+    )
+  let hidden
+  try {
+    await nextPaint()
+    hidden = await web.capturePage()
+  } finally {
+    await web.removeInsertedCSS(hiddenStyle)
+    await nextPaint()
+  }
+
+  const { width, height } = visible.getSize()
+  const viewport = await web.executeJavaScript('({width: innerWidth, height: innerHeight})')
+  const sx = width / viewport.width
+  const sy = height / viewport.height
+  const before = visible.toBitmap()
+  const after = hidden.toBitmap()
+  for (const { text, ball, rings, state } of samples) {
+    if (!rings.length || text.cornerRadius <= rings[0].radius - rings[0].strokeWidth / 2 - 0.5)
+      continue
+    // 文本矩形包含字形四角的空白。仅当矩形靠近环时，检查实际绘制的笔画。
+    const x0 = Math.max(0, Math.floor((text.centerX - ball.width / 2) * sx))
+    const x1 = Math.min(width, Math.ceil((text.centerX + ball.width / 2) * sx))
+    const y0 = Math.max(0, Math.floor((text.centerY - ball.height / 2) * sy))
+    const y1 = Math.min(height, Math.ceil((text.centerY + ball.height / 2) * sy))
+    let radius = 0
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const offset = (y * width + x) * 4
+        const painted = [0, 1, 2].some(
+          (c) => Math.abs(before[offset + c] - after[offset + c]) >= 16
+        )
+        if (painted)
+          radius = Math.max(
+            radius,
+            Math.hypot((x + 0.5) / sx - text.centerX, (y + 0.5) / sy - text.centerY)
+          )
+      }
+    }
+    assert.ok(radius > 0, `${state}: text must have visible pixels`)
+    text.inkRadius = radius
+  }
 }
 
 function assertQuotaRings(entry) {
@@ -165,6 +220,7 @@ async function verifyMinimalWindows() {
     })()`)
 
     const inspected = await inspectMinimalWindows(window)
+    await measureTextInk(window, inspected)
     const screenshotPath = process.argv
       .find((argument) => argument.startsWith('--screenshot='))
       ?.slice('--screenshot='.length)
@@ -208,7 +264,8 @@ async function verifyMinimalWindows() {
       assert.ok(
         entry.text.cornerRadius <= (entry.isApiMode ? 18.5 : MAX_MINIMAL_TEXT_CORNER_RADIUS) &&
           (entry.isApiMode ||
-            entry.text.cornerRadius <= innerRing.radius - innerRing.strokeWidth / 2),
+            (entry.text.inkRadius ?? entry.text.cornerRadius) + 0.25 <=
+              innerRing.radius - innerRing.strokeWidth / 2),
         `${entry.theme}/${entry.state}: text overlaps inner ring`
       )
       colors.add(entry.color)
@@ -250,9 +307,20 @@ async function verifyMinimalWindows() {
       doubleQuota.text.fontSize,
       'same center value must keep its font size when a second ring is added'
     )
-    assert.ok(doubleQuota.rings[1].radius > doubleQuota.rings[0].radius)
-    assert.ok(doubleQuota.rings[1].strokeWidth > doubleQuota.rings[0].strokeWidth)
-    assert.equal(singleQuota.rings[0].strokeWidth, doubleQuota.rings[1].strokeWidth)
+    const [innerRing, outerRing] = doubleQuota.rings
+    const clearGap =
+      outerRing.radius - innerRing.radius - (outerRing.strokeWidth + innerRing.strokeWidth) / 2
+    assert.deepEqual([innerRing.strokeWidth, clearGap, outerRing.strokeWidth], [3.75, 2.75, 4.75])
+    assert.equal(singleQuota.rings[0].strokeWidth, outerRing.strokeWidth)
+    const fullQuota = inspected.find((entry) => entry.state === 'double-full')
+    const fullSingleQuota = inspected.find(
+      (entry) => entry.theme === 'midnight' && entry.state === '100'
+    )
+    assert.equal(
+      fullQuota.text.fontSize,
+      fullSingleQuota.text.fontSize,
+      '100 keeps its single-ring font size'
+    )
     const edgeQuota = inspected.find((entry) => entry.state === 'double-edge')
     assert.ok(edgeQuota)
     assert.equal(edgeQuota.text.value, '0')
@@ -271,7 +339,7 @@ async function verifyMinimalWindows() {
       apiSamples.every((entry) => entry.text.fontSize <= 14),
       'API minimal font must use the production compact size'
     )
-    assert.equal(inspected.length, THEMES.length * 2 + 12)
+    assert.equal(inspected.length, THEMES.length * 2 + 14)
     assert.deepEqual(new Set(inspected.map((entry) => entry.theme)), new Set(THEMES))
     const capsule = window.webContents
     const badgeColors = await capsule.executeJavaScript(`(() => {

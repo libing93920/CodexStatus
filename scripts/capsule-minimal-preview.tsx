@@ -31,6 +31,8 @@ const previewCases: PreviewCase[] = [
   { theme: 'poster', state: 'double-edge', remaining: [100, 0] },
   { theme: 'cyber', state: 'triple', remaining: [80, 50, 10] },
   { theme: 'midnight', state: 'single-25', remaining: [25], periods: [WEEKLY_QUOTA_MINUTES] },
+  { theme: 'midnight', state: 'double-full', remaining: [100, 100] },
+  { theme: 'inksong', state: 'double-full', remaining: [100, 100] },
   ...THEME_IDS.flatMap((theme) => [
     { theme, state: '100', remaining: [100] },
     { theme, state: '0', remaining: [0] }

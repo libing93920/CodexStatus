@@ -6,12 +6,13 @@ import {
   WEEKLY_QUOTA_MINUTES
 } from './minimal-quota'
 
-const MINIMAL_RING_RADIUS = 18
-const QUOTA_STROKE_WIDTH = 2.2
-const WEEKLY_STROKE_WIDTH = 3.4
-const OUTER_RING_INSET = 2.5
-const MINIMAL_RING_INNER_RADIUS = MINIMAL_RING_RADIUS - QUOTA_STROKE_WIDTH / 2
-const MINIMAL_RING_TEXT_RADIUS = MINIMAL_RING_INNER_RADIUS - 1.1
+const QUOTA_STROKE_WIDTH = 3.75
+const WEEKLY_STROKE_WIDTH = 4.75
+const MINIMAL_RING_GAP = 2.75
+const MINIMAL_RING_EDGE_INSET = 0.5
+const MINIMAL_RING_CLEAR_RADIUS = 13
+// 字号沿用原来的测量半径，调节环宽和间隙时不改变文字大小。
+const MINIMAL_RING_TEXT_RADIUS = 15.8
 const MINIMAL_TEXT_PADDING = 0.9
 const MINIMAL_QUOTA_FONT_SCALE = 1.05
 const MINIMAL_QUOTA_MIN_FONT_SIZE = 10.5
@@ -76,10 +77,24 @@ function MinimalQuotaRings({
     ? quotaWindows
     : [{ id: 'empty' }]
   const center = size / 2
-  const ringStep =
-    windows.length > 1
-      ? (center - OUTER_RING_INSET - MINIMAL_RING_RADIUS) / (windows.length - 1)
-      : 0
+  const widths = windows.map((window) =>
+    window.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
+  )
+  const bandWidth = widths.reduce(
+    (sum, width) => sum + width,
+    (windows.length - 1) * MINIMAL_RING_GAP
+  )
+  const outerLimit = center - MINIMAL_RING_EDGE_INSET
+  // 达到窗口尺寸上限时，环宽和净间隙一起等比收缩，中央仍留给数字。
+  const availableWidth = Math.max(widths[0], outerLimit - MINIMAL_RING_CLEAR_RADIUS)
+  const scale = Math.min(1, availableWidth / bandWidth)
+  let innerEdge = outerLimit - bandWidth * scale
+  const rings: { width: number; radius: number }[] = []
+  for (const nominalWidth of widths) {
+    const width = nominalWidth * scale
+    rings.push({ width, radius: innerEdge + width / 2 })
+    innerEdge += width + MINIMAL_RING_GAP * scale
+  }
   return (
     <svg
       className="capsule__minimal-ring"
@@ -91,13 +106,9 @@ function MinimalQuotaRings({
       <g transform={`translate(${center} ${center}) rotate(-90)`} fill="none">
         {windows.map((window, index) => {
           const progress = clampProgressPercent(window.remainingPercent) ?? 0
-          const radius = MINIMAL_RING_RADIUS + index * ringStep
-          const width =
-            window.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
-          // 窗口直径有上限。环数增加时给相邻轨道留出间隙。
-          const strokeWidth = ringStep ? Math.min(width, ringStep * 0.8) : width
+          const { radius, width } = rings[index]
           return (
-            <g key={window.id} strokeWidth={strokeWidth}>
+            <g key={window.id} strokeWidth={width}>
               <circle
                 className="capsule__minimal-ring-track"
                 r={radius}
@@ -107,7 +118,7 @@ function MinimalQuotaRings({
                 className="capsule__minimal-ring-progress"
                 r={radius}
                 stroke={resolveMinimalMetricColor(window.remainingPercent, theme)}
-                strokeLinecap={ringStep && progress > 0 ? 'round' : 'butt'}
+                strokeLinecap={windows.length > 1 && progress > 0 ? 'round' : 'butt'}
                 pathLength={100}
                 strokeDasharray={100}
                 strokeDashoffset={100 - progress}
@@ -152,6 +163,8 @@ export function MinimalCapsule({
     }
   }, [isApiMode, theme, valueFontSize, valueText])
 
+  // 100 是唯一的三位额度数值，略收字宽给内环留白。
+  const compactNumber = !isApiMode && quotaWindows.length > 1 && valueText === '100'
   return (
     <div className="capsule__minimal" aria-hidden="true" style={{ color: valueColor }}>
       <span className="capsule__minimal-deco" />
@@ -161,7 +174,10 @@ export function MinimalCapsule({
       <span
         ref={valueRef}
         className="capsule__minimal-value"
-        style={{ fontSize: `${measuredFontSize}px` }}
+        style={{
+          fontSize: `${measuredFontSize}px`,
+          transform: compactNumber ? 'scaleX(0.92)' : undefined
+        }}
       >
         {valueText}
       </span>
