@@ -30,7 +30,7 @@ async function inspectMinimalWindows(window) {
       const capsule = sample.querySelector('.capsule');
       const ball = sample.querySelector('.capsule__minimal');
       const ringSvg = sample.querySelector('.capsule__minimal-ring');
-      const inactive = sample.querySelector('.capsule__minimal-ring-inactive');
+      const inactive = sample.querySelector('.capsule__minimal-ring-track.capsule__minimal-ring-inactive');
       const progressCircles = [...sample.querySelectorAll('.capsule__minimal-ring-progress')];
       const tracks = sample.querySelectorAll('.capsule__minimal-ring-track');
       const value = sample.querySelector('.capsule__minimal-value');
@@ -46,10 +46,12 @@ async function inspectMinimalWindows(window) {
         state: sample.dataset.state,
         isApiMode: sample.dataset.api === 'true',
         weeklyOnly: sample.dataset.periods === '10080',
+        trackCount: tracks.length,
         inactive: inactive ? {
           radius: Number(inactive.getAttribute('r')),
           strokeWidth: parseFloat(getComputedStyle(inactive).strokeWidth),
           stroke: getComputedStyle(inactive).stroke,
+          opacity: getComputedStyle(inactive).opacity,
           dash: getComputedStyle(inactive).strokeDasharray
         } : undefined,
         expectedProgress: sample.dataset.progress
@@ -58,8 +60,8 @@ async function inspectMinimalWindows(window) {
         expectedSize: Number(sample.dataset.size),
         capsule: { width: capsule.getBoundingClientRect().width, height: capsule.getBoundingClientRect().height },
         ball: { width: ball.getBoundingClientRect().width, height: ball.getBoundingClientRect().height },
-        rings: progressCircles.map((progress, index) => {
-          const track = tracks[index];
+        rings: progressCircles.map((progress) => {
+          const track = progress.parentElement.querySelector('.capsule__minimal-ring-track');
           return {
             pathLength: progress?.getAttribute('pathLength'),
             dashOffset: Number(progress?.getAttribute('stroke-dashoffset')),
@@ -69,6 +71,7 @@ async function inspectMinimalWindows(window) {
             trackWidth: Number(getComputedStyle(track).strokeWidth.replace('px', '')),
             trackStroke: getComputedStyle(track).stroke,
             trackOpacity: getComputedStyle(track).opacity,
+            trackDash: getComputedStyle(track).strokeDasharray,
             progressStroke: getComputedStyle(progress).stroke,
             lineCap: getComputedStyle(progress).strokeLinecap
           };
@@ -165,9 +168,7 @@ function assertQuotaRings(entry) {
   const name = `${entry.theme}/${entry.state}`
   if (entry.weeklyOnly) {
     assert.equal(entry.ball.width, 50, name)
-    assert.equal(entry.inactive?.strokeWidth, 2, name)
-    assert.equal(entry.inactive.stroke, 'rgba(128, 128, 128, 0.4)', name)
-    assert.equal(entry.inactive.dash, 'none', name)
+    assert.ok(entry.inactive, name)
   } else {
     assert.equal(entry.inactive, undefined, name)
   }
@@ -179,6 +180,7 @@ function assertQuotaRings(entry) {
 
   const progress = entry.expectedProgress
   const expectedOffsets = progress.length ? progress.map((value) => 100 - value) : [100]
+  assert.equal(entry.trackCount, expectedOffsets.length + Number(entry.weeklyOnly), name)
   assert.deepEqual(entry.ringSize, entry.ball, name)
   assert.deepEqual(
     entry.rings.map((ring) => ring.dashOffset),
@@ -330,7 +332,16 @@ async function verifyMinimalWindows() {
     assert.deepEqual([innerRing.strokeWidth, clearGap, outerRing.strokeWidth], [3.75, 2.75, 4.75])
     assert.equal(singleQuota.rings[0].strokeWidth, innerRing.strokeWidth)
     for (const sample of inspected.filter((entry) => entry.weeklyOnly)) {
-      assert.equal(sample.inactive.radius, innerRing.radius)
+      const reference = inspected.find(
+        (entry) => entry.theme === sample.theme && entry.expectedProgress.length === 2
+      ).rings[0]
+      assert.deepEqual(sample.inactive, {
+        radius: reference.trackRadius,
+        strokeWidth: reference.trackWidth,
+        stroke: reference.trackStroke,
+        opacity: reference.trackOpacity,
+        dash: reference.trackDash
+      })
       assert.equal(sample.rings[0].radius, outerRing.radius)
       assert.equal(sample.rings[0].strokeWidth, outerRing.strokeWidth)
     }

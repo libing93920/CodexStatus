@@ -8,7 +8,6 @@ import {
 
 const QUOTA_STROKE_WIDTH = 3.75
 const WEEKLY_STROKE_WIDTH = 4.75
-const INACTIVE_STROKE_WIDTH = 2
 const MINIMAL_RING_GAP = 2.75
 const MINIMAL_RING_EDGE_INSET = 0.5
 const MINIMAL_RING_CLEAR_RADIUS = 13
@@ -79,12 +78,12 @@ function MinimalQuotaRings({
   const windows: MinimalCapsuleProps['quotaWindows'] = quotaWindows.length
     ? quotaWindows
     : [{ id: 'empty' }]
+  // 缺少 5h 时只保留它的底轨，中心额度仍取自实际窗口。
+  const slots = weeklyOnly ? [undefined, ...windows] : windows
   const center = size / 2
-  const widths = windows.map((window) =>
-    window.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
+  const widths = slots.map((window) =>
+    window?.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
   )
-  // 预留 5h 的位置，周环在短周期额度消失或恢复时仍落在同一条轨道上。
-  if (weeklyOnly) widths.unshift(QUOTA_STROKE_WIDTH)
   const bandWidth = widths.reduce(
     (sum, width) => sum + width,
     (widths.length - 1) * MINIMAL_RING_GAP
@@ -109,33 +108,31 @@ function MinimalQuotaRings({
       aria-hidden="true"
     >
       <g transform={`translate(${center} ${center}) rotate(-90)`} fill="none">
-        {weeklyOnly && (
-          <circle
-            className="capsule__minimal-ring-inactive"
-            r={rings[0].radius}
-            stroke="rgba(128, 128, 128, 0.4)"
-            strokeWidth={INACTIVE_STROKE_WIDTH * scale}
-          />
-        )}
-        {windows.map((window, index) => {
-          const progress = clampProgressPercent(window.remainingPercent) ?? 0
-          const { radius, width } = rings[weeklyOnly ? index + 1 : index]
+        {slots.map((window, index) => {
+          const progress = clampProgressPercent(window?.remainingPercent) ?? 0
+          const { radius, width } = rings[index]
           return (
-            <g key={window.id} strokeWidth={width}>
+            <g key={window ? `quota:${window.id}` : 'missing-5h'} strokeWidth={width}>
               <circle
-                className="capsule__minimal-ring-track"
+                className={
+                  window
+                    ? 'capsule__minimal-ring-track'
+                    : 'capsule__minimal-ring-track capsule__minimal-ring-inactive'
+                }
                 r={radius}
                 stroke="var(--capsule-minimal-track)"
               />
-              <circle
-                className="capsule__minimal-ring-progress"
-                r={radius}
-                stroke={resolveMinimalMetricColor(window.remainingPercent, theme)}
-                strokeLinecap={windows.length > 1 && progress > 0 ? 'round' : 'butt'}
-                pathLength={100}
-                strokeDasharray={100}
-                strokeDashoffset={100 - progress}
-              />
+              {window && (
+                <circle
+                  className="capsule__minimal-ring-progress"
+                  r={radius}
+                  stroke={resolveMinimalMetricColor(window.remainingPercent, theme)}
+                  strokeLinecap={slots.length > 1 && progress > 0 ? 'round' : 'butt'}
+                  pathLength={100}
+                  strokeDasharray={100}
+                  strokeDashoffset={100 - progress}
+                />
+              )}
             </g>
           )
         })}
