@@ -3,7 +3,9 @@ productName: CodexStatus
 directories:
   buildResources: build
 files:
-  - 'out/**/*'
+  - 'out/main/**/*'
+  - 'out/preload/**/*'
+  - 'out/renderer/**/*'
   - 'package.json'
   - 'build/icon-*.png'
   - '!**/.vscode/*'
