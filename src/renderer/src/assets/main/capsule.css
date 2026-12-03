@@ -1278,6 +1278,8 @@ body {
 
 .capsule__quota-groups {
   --quota-divider: color-mix(in srgb, currentColor 24%, transparent);
+  --quota-weekly-size: 15px;
+  --quota-five-hour-size: 12px;
   position: relative;
   z-index: 1;
   display: flex;
@@ -1285,8 +1287,9 @@ body {
   justify-content: center;
   width: max-content;
   height: max-content;
-  gap: 7px;
-  padding: 7px 9px;
+  min-height: 38px;
+  gap: 9px;
+  padding: 9px 12px;
   pointer-events: none;
 }
 
@@ -1294,7 +1297,7 @@ body {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 6px;
   color: var(--capsule-text, rgba(240, 245, 250, 0.94));
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1324,36 +1327,38 @@ body {
 }
 
 .capsule__quota-weekly {
-  font-size: 13px;
+  font-size: var(--quota-weekly-size);
   font-weight: 650;
 }
 
 .capsule__quota-five-hour {
-  font-size: 11px;
+  font-size: var(--quota-five-hour-size);
   font-weight: 600;
   color: color-mix(in srgb, var(--capsule-text, #fff) 78%, transparent);
 }
 
 .capsule__quota-empty {
-  font-size: 12px;
+  font-size: var(--quota-weekly-size);
   font-weight: 600;
   color: var(--capsule-text, rgba(240, 245, 250, 0.94));
 }
 
 .capsule__quota-groups.is-vertical {
-  width: 50px;
+  --quota-weekly-size: 18px;
+  --quota-five-hour-size: 14px;
+  /* 单独的 5h 标签与 100% 可能宽于常规贴边尺寸。 */
+  min-width: 56px;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: 0;
-  padding: 7px 4px;
+  padding: 7px 5px;
 }
 
 .capsule__quota-groups.is-vertical .capsule__quota-group {
-  width: 100%;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   padding: 4px 0;
 }
 
@@ -1364,8 +1369,8 @@ body {
 }
 
 .capsule__quota-groups.is-vertical .capsule__quota-icon {
-  width: 12px;
-  height: 12px;
+  width: 18px;
+  height: 18px;
 }
 
 .capsule--minimal {

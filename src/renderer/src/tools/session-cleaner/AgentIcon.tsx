@@ -103,6 +103,42 @@ const AGENT_ICONS: Record<CleanerSourceKind, ReactNode> = {
   )
 }
 
+export function GeminiColorIcon(): ReactNode {
+  const id = useId()
+  return (
+    <svg
+      className="calm-agent-icon"
+      data-agent-icon="gemini"
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+    >
+      <defs>
+        <clipPath id={`${id}-star`}>{AGENT_ICONS.gemini}</clipPath>
+        <linearGradient id={`${id}-bands`} x2="0%" y2="100%">
+          <stop offset="28%" stopColor="#f2483e" />
+          <stop offset="48%" stopColor="#fbbc04" />
+          <stop offset="78%" stopColor="#00b768" />
+        </linearGradient>
+        <radialGradient
+          id={`${id}-blue`}
+          gradientUnits="userSpaceOnUse"
+          cx="0"
+          cy="0"
+          r="1"
+          gradientTransform="translate(19.4 11.6) scale(15.5 10.3)"
+        >
+          <stop offset="52%" stopColor="#3186ff" />
+          <stop offset="100%" stopColor="#3186ff" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <g clipPath={`url(#${id}-star)`}>
+        <rect width="24" height="24" fill={`url(#${id}-bands)`} />
+        <rect width="24" height="24" fill={`url(#${id}-blue)`} />
+      </g>
+    </svg>
+  )
+}
+
 export function AgentIcon({ kind }: { kind: CleanerSourceKind }): ReactNode {
   return (
     <svg

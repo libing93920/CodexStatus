@@ -1,6 +1,6 @@
 import type { CapsuleQuotas, LocaleCode, PercentageMode, ThemeId } from '../../shared/capsule'
 import { resolveMinimalMetricColor } from './minimal-quota'
-import { AgentIcon } from './tools/session-cleaner/AgentIcon'
+import { AgentIcon, GeminiColorIcon } from './tools/session-cleaner/AgentIcon'
 import { AGENT_BRAND_COLORS } from './tools/session-cleaner/agent-brand'
 
 interface QuotaGroupsCapsuleProps {
@@ -44,7 +44,7 @@ export function QuotaGroupsCapsule({
             role="group"
           >
             <span className="capsule__quota-icon" style={{ color: AGENT_BRAND_COLORS[icon] }}>
-              <AgentIcon kind={icon} />
+              {icon === 'gemini' ? <GeminiColorIcon /> : <AgentIcon kind={icon} />}
             </span>
             {weekly !== undefined ? (
               <span

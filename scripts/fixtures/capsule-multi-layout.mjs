@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 
-export async function waitForMeasuredCapsule(window, vertical) {
+export async function waitForMeasuredCapsule(window, vertical, antigravityMode = 'weekly-only') {
   return waitUntil(async () => {
     const layout = await window.webContents.executeJavaScript(`(() => {
       const box = (element) => {
@@ -17,19 +17,35 @@ export async function waitForMeasuredCapsule(window, vertical) {
         range.selectNodeContents(element)
         return { text: element.textContent.trim(), box: box(element), range: box(range),
           whiteSpace: getComputedStyle(element).whiteSpace,
+          fontSize: Number.parseFloat(getComputedStyle(element).fontSize),
           lines: range.getClientRects().length,
           clientWidth: element.clientWidth, scrollWidth: element.scrollWidth }
       }
       const capsule = document.querySelector('.capsule')
       const groupsRoot = document.querySelector('.capsule__quota-groups')
-      const groups = Array.from(document.querySelectorAll('.capsule__quota-group')).map((group) => ({
-        label: group.getAttribute('aria-label'), box: box(group),
-        left: getComputedStyle(group).borderLeftWidth,
-        top: getComputedStyle(group).borderTopWidth,
-        icon: box(group.querySelector('.capsule__quota-icon')),
-        weekly: text(group.querySelector('.capsule__quota-weekly')),
-        fiveHour: text(group.querySelector('.capsule__quota-five-hour'))
-      }))
+      const groups = Array.from(document.querySelectorAll('.capsule__quota-group')).map((group) => {
+        const icon = group.querySelector('.capsule__quota-icon')
+        const gemini = icon?.querySelector('[data-agent-icon="gemini"]')
+        const weeklyElement = group.querySelector('.capsule__quota-weekly')
+        const fiveHourElement = group.querySelector('.capsule__quota-five-hour')
+        const weekly = text(weeklyElement)
+        const fiveHour = text(fiveHourElement)
+        return {
+          label: group.getAttribute('aria-label'), box: box(group),
+          left: getComputedStyle(group).borderLeftWidth,
+          top: getComputedStyle(group).borderTopWidth,
+          icon: box(icon), weekly, fiveHour,
+          metricGap: weeklyElement && fiveHourElement
+            ? box(fiveHourElement).x - box(weeklyElement).x - box(weeklyElement).width
+            : undefined,
+          geminiPaint: gemini ? {
+            gradientFill: Array.from(gemini.querySelectorAll('rect')).some((rect) =>
+              getComputedStyle(rect).fill.startsWith('url(')),
+            colors: Array.from(gemini.querySelectorAll('stop'), (stop) =>
+              getComputedStyle(stop).stopColor)
+          } : undefined
+        }
+      })
       return { section: box(capsule), sectionSize: { width: capsule?.offsetWidth, height: capsule?.offsetHeight },
         viewport: { width: innerWidth, height: innerHeight },
         vertical: groupsRoot?.classList.contains('is-vertical') === true,
@@ -43,11 +59,28 @@ export async function waitForMeasuredCapsule(window, vertical) {
     assert.deepEqual(layout.viewport, { width: bounds.width, height: bounds.height })
     assert.equal(layout.groups[0].weekly?.text, '0%')
     assert.equal(layout.groups[0].fiveHour?.text, '100%')
-    assert.equal(layout.groups[1].weekly?.text, '100%')
+    if (antigravityMode === 'weekly-only') {
+      assert.equal(layout.groups[1].weekly?.text, '100%')
+      assert.equal(layout.groups[1].fiveHour, null)
+    } else {
+      assert.equal(layout.groups[1].weekly, null)
+      assert.equal(layout.groups[1].fiveHour?.text, '5h 100%')
+    }
     assertSectionFit(layout)
     assertGroupLayout(layout, vertical)
-    if (!vertical)
+    assertGeminiPaint(layout.groups[1])
+    if (!vertical) {
       assert.ok(bounds.width > bounds.height, 'Capsule should fit measured landscape content')
+      assert.ok(
+        layout.sectionSize.height >= 37 && layout.sectionSize.height <= 42,
+        `Horizontal capsule should be about 38px tall, got ${layout.sectionSize.height}px`
+      )
+    } else {
+      assert.ok(
+        bounds.width >= 56,
+        `Orb capsule width should be at least 56px, got ${bounds.width}px`
+      )
+    }
     return { ...layout, bounds }
   })
 }
@@ -98,24 +131,41 @@ function assertSectionFit(layout) {
 function assertGroupLayout(layout, vertical) {
   const [codex, antigravity] = layout.groups
   assert.ok(codex.fiveHour, 'Codex group should include a 5h value')
-  assert.equal(antigravity.fiveHour, null, 'Antigravity fixture intentionally has no 5h value')
-  assert.ok(antigravity.weekly, 'Group without 5h must keep its weekly value')
   if (vertical) {
     assert.notEqual(antigravity.top, '0px', 'Vertical separator must use its horizontal edge')
     assert.ok(codex.box.centerY < antigravity.box.centerY, 'Vertical groups must stack in order')
-    for (const group of layout.groups) {
-      assertCentered(group, group.icon, 'x', 'icon')
-      assertCentered(group, group.weekly.box, 'x', 'weekly value')
-      if (group.fiveHour) assertCentered(group, group.fiveHour.box, 'x', '5h value')
-    }
   } else {
     assert.notEqual(antigravity.left, '0px', 'Horizontal separator must use its vertical edge')
-    for (const group of layout.groups) {
-      assertCentered(group, group.icon, 'y', 'icon')
-      assertCentered(group, group.weekly.box, 'y', 'weekly value')
-      if (group.fiveHour) assertCentered(group, group.fiveHour.box, 'y', '5h value')
-    }
   }
+  const axis = vertical ? 'x' : 'y'
+  const iconSize = vertical ? 18 : 16
+  for (const group of layout.groups) {
+    assertCentered(group, group.icon, axis, 'icon')
+    assert.equal(group.icon.width, iconSize)
+    assert.equal(group.icon.height, iconSize)
+    if (group.weekly) {
+      assert.equal(group.weekly.fontSize, vertical ? 18 : 15)
+      assertCentered(group, group.weekly.box, axis, 'weekly value')
+    }
+    if (group.fiveHour) {
+      assert.equal(group.fiveHour.fontSize, vertical ? 14 : 12)
+      assertCentered(group, group.fiveHour.box, axis, '5h value')
+    }
+    if (!vertical && group.weekly && group.fiveHour)
+      assert.ok(Math.abs(group.metricGap - 6) <= 1, `${group.label} values should be 6px apart`)
+  }
+}
+
+function assertGeminiPaint(group) {
+  assert.equal(
+    group.geminiPaint?.gradientFill,
+    true,
+    'Gemini star should use rendered gradient paint'
+  )
+  assert.ok(
+    new Set(group.geminiPaint.colors).size >= 4,
+    'Gemini star should render several distinct colors'
+  )
 }
 
 function assertCentered(group, element, axis, label) {

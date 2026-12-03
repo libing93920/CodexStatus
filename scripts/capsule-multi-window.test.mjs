@@ -115,8 +115,9 @@ function codexFixture() {
   })}\n`
 }
 
-function antigravityFixture() {
+function antigravityFixture(period = 'weekly') {
   const now = new Date()
+  const resetInMs = period === '5h' ? 3_600_000 : 86_400_000
   return JSON.stringify({
     fetchedAt: now.toISOString(),
     pollIntervalMs: 180_000,
@@ -127,9 +128,9 @@ function antigravityFixture() {
             displayName: 'Gemini Models',
             buckets: [
               {
-                window: 'weekly',
+                window: period,
                 remainingFraction: 1,
-                resetTime: new Date(now.getTime() + 86_400_000).toISOString()
+                resetTime: new Date(now.getTime() + resetInMs).toISOString()
               }
             ]
           }
@@ -216,6 +217,7 @@ async function verifyPersistPhase(api, window, screen) {
   await assertPainted(window)
 
   const left = await verifyDock(api, window, screen, 'left')
+  await verifyVerticalFiveHourOnly(api, window)
   await moveCapsuleToCenter(api, screen)
   await waitForMeasuredCapsule(window, false)
   const right = await verifyDock(api, window, screen, 'right')
@@ -232,6 +234,23 @@ async function verifyPersistPhase(api, window, screen) {
     left: `${left.bounds.width}x${left.bounds.height}`,
     right: `${right.bounds.width}x${right.bounds.height}`
   }
+}
+
+async function verifyVerticalFiveHourOnly(api, window) {
+  const quotaFile = process.env.ANTIGRAVITY_QUOTA_FILE
+  const initialSettings = await api.bootstrap()
+  await api.updateSettings({ theme: 'cyber' })
+  await writeFile(quotaFile, antigravityFixture('5h'), 'utf8')
+  await api.refreshStatus()
+  const wide = await waitForMeasuredCapsule(window, true, '5h-only')
+  assert.ok(
+    wide.bounds.width > 56,
+    `Cyber theme 5h 100% should expand beyond minimum orb width: ${wide.bounds.width}px`
+  )
+  await writeFile(quotaFile, antigravityFixture(), 'utf8')
+  await api.refreshStatus()
+  await api.updateSettings({ theme: initialSettings.settings.theme })
+  await waitForMeasuredCapsule(window, true)
 }
 
 async function verifyDock(api, window, screen, edge) {
@@ -323,6 +342,7 @@ async function waitForCapsuleApi(window) {
     return Object.fromEntries(
       [
         'bootstrap',
+        'refreshStatus',
         'updateSettings',
         'setCapsuleSize',
         'setCapsuleMinimal',
