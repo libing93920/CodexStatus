@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type JSX } from 'react'
+import { useEffectEvent, useLayoutEffect, useRef, useState, type JSX } from 'react'
 import type { RateLimitWindowSnapshot, ThemeId } from '../../shared/capsule'
 import {
   clampProgressPercent,
@@ -30,6 +30,7 @@ export interface MinimalCapsuleProps {
   size: number
   weeklyOnly: boolean
   isApiMode: boolean
+  sourceKey?: string
 }
 
 function resolveMeasuredFontSize(
@@ -69,12 +70,42 @@ function resolveMeasuredFontSize(
   return Math.max(10, Math.floor(adjustedFontSize * 10) / 10)
 }
 
+type RingProps = Pick<
+  MinimalCapsuleProps,
+  'quotaWindows' | 'size' | 'theme' | 'weeklyOnly' | 'sourceKey'
+>
+
+interface RingFrame extends RingProps {
+  shape: string
+  reading: string
+  entering: boolean
+  showProgress: boolean
+}
+
 function MinimalQuotaRings({
-  quotaWindows,
-  size,
-  theme,
-  weeklyOnly
-}: Pick<MinimalCapsuleProps, 'quotaWindows' | 'size' | 'theme' | 'weeklyOnly'>): JSX.Element {
+  frame,
+  exiting,
+  onHidden
+}: {
+  frame: RingFrame
+  exiting: boolean
+  onHidden: () => void
+}): JSX.Element {
+  const { quotaWindows, size, theme, weeklyOnly, sourceKey } = frame
+  const svg = useRef<SVGSVGElement>(null)
+  const retire = useEffectEvent(onHidden)
+  useLayoutEffect(() => {
+    if (!exiting || !svg.current) return
+    let active = true
+    const fades = svg.current.getAnimations().map((animation) => animation.finished)
+    // 快速反向切换沿用这一层的实际透明度；关闭动画时也能及时移除旧层。
+    void Promise.allSettled(fades).then(() => {
+      if (active) retire()
+    })
+    return () => {
+      active = false
+    }
+  }, [exiting])
   const windows: MinimalCapsuleProps['quotaWindows'] = quotaWindows.length
     ? quotaWindows
     : [{ id: 'empty' }]
@@ -101,7 +132,8 @@ function MinimalQuotaRings({
   }
   return (
     <svg
-      className="capsule__minimal-ring"
+      ref={svg}
+      className={`capsule__minimal-ring-layer ${exiting ? 'capsule__minimal-ring-exit' : 'capsule__minimal-ring'}${frame.entering ? ' is-entering' : ''}`}
       viewBox={`0 0 ${size} ${size}`}
       width={size}
       height={size}
@@ -115,16 +147,22 @@ function MinimalQuotaRings({
             <g key={window ? `quota:${window.id}` : 'missing-5h'} strokeWidth={width}>
               <circle
                 className={
-                  window
-                    ? 'capsule__minimal-ring-track'
-                    : 'capsule__minimal-ring-track capsule__minimal-ring-inactive'
+                  exiting
+                    ? 'capsule__minimal-ring-exit-track'
+                    : `capsule__minimal-ring-track${window ? '' : ' capsule__minimal-ring-inactive'}`
                 }
                 r={radius}
                 stroke="var(--capsule-minimal-track)"
               />
-              {window && (
+              {window && frame.showProgress && (
                 <circle
-                  className="capsule__minimal-ring-progress"
+                  key={sourceKey}
+                  className={
+                    exiting
+                      ? 'capsule__minimal-ring-exit-progress'
+                      : 'capsule__minimal-ring-progress'
+                  }
+                  style={progress === 0 ? { transition: 'none' } : undefined}
                   r={radius}
                   stroke={resolveMinimalMetricColor(window.remainingPercent, theme)}
                   strokeLinecap={slots.length > 1 && progress > 0 ? 'round' : 'butt'}
@@ -141,16 +179,80 @@ function MinimalQuotaRings({
   )
 }
 
-export function MinimalCapsule({
+function RingLayers(props: RingProps & { isApiMode: boolean }): JSX.Element {
+  const { quotaWindows, weeklyOnly, isApiMode, size, theme, sourceKey } = props
+  // 环的位置和粗细决定图层身份，反向切换时让同一 SVG 从当前透明度继续过渡。
+  const shape = isApiMode
+    ? 'none'
+    : JSON.stringify([
+        weeklyOnly,
+        quotaWindows.map((w) => w.windowMinutes === WEEKLY_QUOTA_MINUTES)
+      ])
+  const reading = JSON.stringify(quotaWindows.map((w) => [w.id, w.remainingPercent]))
+  const frame = {
+    quotaWindows,
+    weeklyOnly,
+    size,
+    theme,
+    sourceKey,
+    shape,
+    reading,
+    entering: false,
+    showProgress: true
+  }
+  const [layers, setLayers] = useState<RingFrame[]>(() => [frame])
+  const front = layers[layers.length - 1]
+  const sourceChanged = front.sourceKey !== sourceKey
+  if (
+    front.shape !== shape ||
+    front.reading !== reading ||
+    front.size !== size ||
+    front.theme !== theme ||
+    sourceChanged
+  ) {
+    const discardProgress = sourceChanged || quotaWindows.some((w) => w.remainingPercent === 0)
+    const outgoing = layers.filter((layer) => layer.shape !== shape && layer.shape !== 'none')
+    setLayers([
+      ...outgoing.map((layer) => (discardProgress ? { ...layer, showProgress: false } : layer)),
+      { ...frame, entering: front.entering || front.shape !== shape }
+    ])
+  }
+  return (
+    <>
+      {layers.map(
+        (layer) =>
+          layer.shape !== 'none' && (
+            <MinimalQuotaRings
+              key={layer.shape}
+              frame={layer}
+              exiting={layer !== front}
+              onHidden={() =>
+                setLayers((current) =>
+                  current.filter(
+                    (entry) => entry.shape !== layer.shape || entry === current[current.length - 1]
+                  )
+                )
+              }
+            />
+          )
+      )}
+    </>
+  )
+}
+
+type ValueProps = Pick<
+  MinimalCapsuleProps,
+  'theme' | 'valueText' | 'valueFontSize' | 'valueColor' | 'isApiMode'
+> & { compact: boolean }
+
+function MinimalValue({
   theme,
   valueText,
-  valueColor,
   valueFontSize,
-  quotaWindows,
-  size,
-  weeklyOnly,
-  isApiMode
-}: MinimalCapsuleProps): JSX.Element {
+  valueColor,
+  isApiMode,
+  compact
+}: ValueProps): JSX.Element {
   const valueRef = useRef<HTMLSpanElement | null>(null)
   const [measuredFontSize, setMeasuredFontSize] = useState(valueFontSize)
 
@@ -174,29 +276,62 @@ export function MinimalCapsule({
     }
   }, [isApiMode, theme, valueFontSize, valueText])
 
-  // 100 是唯一的三位额度数值，略收字宽给内环留白。
-  const compactNumber = !isApiMode && (quotaWindows.length > 1 || weeklyOnly) && valueText === '100'
+  const placeholder = valueText === '--'
+  const [lastNumber, setLastNumber] = useState({
+    text: placeholder ? '' : valueText,
+    color: valueColor,
+    size: measuredFontSize,
+    compact
+  })
+  if (
+    !placeholder &&
+    (lastNumber.text !== valueText ||
+      lastNumber.color !== valueColor ||
+      lastNumber.size !== measuredFontSize ||
+      lastNumber.compact !== compact)
+  ) {
+    setLastNumber({ text: valueText, color: valueColor, size: measuredFontSize, compact })
+  }
+
+  const shown = 'capsule__minimal-text capsule__minimal-value'
+  const hidden = 'capsule__minimal-text capsule__minimal-value-exit'
+  const transition = valueText === '0' ? 'none' : undefined
+  const placeholderColor =
+    placeholder || isApiMode ? valueColor : resolveMinimalMetricColor(undefined, theme)
   return (
-    <div className="capsule__minimal" aria-hidden="true" style={{ color: valueColor }}>
-      <span className="capsule__minimal-deco" />
-      {!isApiMode ? (
-        <MinimalQuotaRings
-          quotaWindows={quotaWindows}
-          size={size}
-          theme={theme}
-          weeklyOnly={weeklyOnly}
-        />
-      ) : null}
+    <>
       <span
-        ref={valueRef}
-        className="capsule__minimal-value"
+        ref={placeholder ? valueRef : undefined}
+        className={placeholder ? shown : hidden}
+        style={{ fontSize: measuredFontSize, color: placeholderColor, transition }}
+      >
+        --
+      </span>
+      <span
+        ref={placeholder ? undefined : valueRef}
+        className={placeholder ? hidden : shown}
         style={{
-          fontSize: `${measuredFontSize}px`,
-          transform: compactNumber ? 'scaleX(0.92)' : undefined
+          fontSize: lastNumber.size,
+          color: lastNumber.color,
+          transform: lastNumber.compact ? 'scaleX(0.92)' : undefined,
+          transition
         }}
       >
-        {valueText}
+        {lastNumber.text}
       </span>
+    </>
+  )
+}
+
+export function MinimalCapsule(props: MinimalCapsuleProps): JSX.Element {
+  const { isApiMode, quotaWindows, weeklyOnly, valueText } = props
+  // 100 是唯一的三位额度数值，略收字宽给内环留白。
+  const compact = !isApiMode && (quotaWindows.length > 1 || weeklyOnly) && valueText === '100'
+  return (
+    <div className="capsule__minimal" aria-hidden="true">
+      <span className="capsule__minimal-deco" />
+      <RingLayers {...props} />
+      <MinimalValue key={props.sourceKey} {...props} compact={compact} />
     </div>
   )
 }

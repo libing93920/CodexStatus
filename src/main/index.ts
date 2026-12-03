@@ -118,6 +118,10 @@ import {
 import { CodexActivityService } from './services/codex-activity'
 import { CapsuleWindowDiagnostics } from './services/capsule-window-diagnostics'
 import {
+  resolveCapsuleMinimalBounds,
+  type CapsuleMinimalSession
+} from './windows/capsule-minimal-bounds'
+import {
   formatDiagError,
   logDiag,
   perfEnd,
@@ -271,7 +275,7 @@ let currentPanelView: PanelView = 'details'
 let panelFocusUpdate = false
 let panelFocusTarget: PanelFocusTarget | undefined
 let currentAnnouncement: AnnouncementState | null = null
-let capsuleMinimalRuntime: { width: number; height: number } | null = null
+let capsuleMinimalRuntime: CapsuleMinimalSession | null = null
 // 拖动期间尺寸测量只更新缓存，保留起拖尺寸以维持鼠标锚点。
 let capsuleDragSize:
   | {
@@ -366,15 +370,17 @@ function createCapsuleWindow(): BrowserWindow {
 
   window.on('move', () => {
     const bounds = window.getBounds()
-    persistedState = {
-      ...persistedState,
-      window: {
-        ...persistedState.window,
-        x: bounds.x,
-        y: bounds.y
+    if (!capsuleMinimalRuntime) {
+      persistedState = {
+        ...persistedState,
+        window: {
+          ...persistedState.window,
+          x: bounds.x,
+          y: bounds.y
+        }
       }
+      queuePersistState()
     }
-    queuePersistState()
     positionCapsuleHoverWindow()
   })
   window.on('resize', positionCapsuleHoverWindow)
@@ -399,6 +405,7 @@ function createCapsuleWindow(): BrowserWindow {
   })
   window.on('closed', () => {
     capsuleDragSize = undefined
+    capsuleMinimalRuntime = null
   })
 
   window.webContents.setWindowOpenHandler((details) => {
@@ -800,24 +807,21 @@ if (hasSingleInstanceLock) {
 
     // 显示器配置变更（拔插显示器/RDP/分辨率变化）时，修正窗口位置防止掉出屏幕
     screen.on('display-metrics-changed', () => {
-      if (mainWindow && mainWindow.isVisible()) {
-        showWindow()
-      }
+      handleCapsuleDisplayChange()
       if (islandWindow && !islandWindow.isDestroyed()) {
         refreshIslandPosition()
         syncIslandWindowVisibility('display-metrics')
       }
     })
     screen.on('display-added', () => {
+      if (capsuleMinimalRuntime) applyCapsuleRuntimeBounds()
       if (islandWindow && !islandWindow.isDestroyed()) {
         refreshIslandPosition()
         syncIslandWindowVisibility('display-added')
       }
     })
     screen.on('display-removed', () => {
-      if (mainWindow && mainWindow.isVisible()) {
-        showWindow()
-      }
+      handleCapsuleDisplayChange()
       if (islandWindow && !islandWindow.isDestroyed()) {
         refreshIslandPosition()
         syncIslandWindowVisibility('display-removed')
@@ -1219,7 +1223,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle(CHANNELS.setCapsuleMinimal, async (_event, payload: CapsuleMinimalPayload) => {
     if (!mainWindow || mainWindow.isDestroyed()) return
     if (payload?.enabled === true) {
-      capsuleMinimalRuntime = {
+      const anchorSize = Math.round(
+        clamp(
+          getFiniteNumber(payload.anchorSize, CAPSULE_MINIMAL_WINDOW_SIZE.width),
+          24,
+          CAPSULE_MINIMAL_MAX_SIZE
+        )
+      )
+      const size = {
         width: Math.round(
           clamp(
             getFiniteNumber(payload.size?.width, CAPSULE_MINIMAL_WINDOW_SIZE.width),
@@ -1235,15 +1246,18 @@ function registerIpcHandlers(): void {
           )
         )
       }
-      const size = capsuleMinimalRuntime
-      mainWindow.setBounds(centerResizeBounds(mainWindow.getBounds(), size.width, size.height))
+      const current = mainWindow.getBounds()
+      capsuleMinimalRuntime = {
+        ...size,
+        centerX: capsuleMinimalRuntime?.centerX ?? current.x + current.width / 2,
+        centerY: capsuleMinimalRuntime?.centerY ?? current.y + current.height / 2,
+        anchorSize: Math.max(capsuleMinimalRuntime?.anchorSize ?? 0, anchorSize)
+      }
+      applyCapsuleRuntimeBounds()
       return
     }
     capsuleMinimalRuntime = null
-    const target = resolveCapsuleBounds(persistedState.window)
-    const restored = centerResizeBounds(mainWindow.getBounds(), target.width, target.height)
-    if (persistedState.window.dockEdge) restored.x = target.x
-    mainWindow.setBounds(restored)
+    applyCapsuleRuntimeBounds()
   })
 
   // 发送局域网广播消息:校验失败返回原因(渲染层据此区分提示);成功后回显给自己
@@ -1685,11 +1699,15 @@ function toggleWindowVisibility(): void {
   } else {
     userHidCapsule = false
     // 用户主动点击托盘:即使无数据也显示(守卫仅拦自动 show 路径,不拦用户主动操作)
-    const bounds = resolveCapsuleRuntimeBounds()
-    mainWindow.setBounds(bounds)
+    applyCapsuleRuntimeBounds()
     mainWindow.show()
     mainWindow.focus()
   }
+}
+
+function handleCapsuleDisplayChange(): void {
+  if (capsuleMinimalRuntime) applyCapsuleRuntimeBounds()
+  else if (mainWindow?.isVisible()) showWindow()
 }
 
 function showWindow(): void {
@@ -1702,8 +1720,7 @@ function showWindow(): void {
     return
   }
 
-  const bounds = resolveCapsuleRuntimeBounds()
-  mainWindow.setBounds(bounds)
+  applyCapsuleRuntimeBounds()
   mainWindow.show()
   mainWindow.focus()
 }
@@ -2316,31 +2333,19 @@ function syncCapsuleWindowBounds(): void {
   }
 }
 
-function centerResizeBounds(current: Rectangle, width: number, height: number): Rectangle {
-  const workArea = getTargetWorkArea(current.x, current.y)
-  const minX = workArea.x + CAPSULE_EDGE_GAP
-  const minY = workArea.y + CAPSULE_EDGE_GAP
-  return {
-    x: clamp(
-      current.x + Math.round((current.width - width) / 2),
-      minX,
-      Math.max(minX, workArea.x + workArea.width - width - CAPSULE_EDGE_GAP)
-    ),
-    y: clamp(
-      current.y + Math.round((current.height - height) / 2),
-      minY,
-      Math.max(minY, workArea.y + workArea.height - height - CAPSULE_EDGE_GAP)
-    ),
-    width,
-    height
+function applyCapsuleRuntimeBounds(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (!capsuleMinimalRuntime) {
+    mainWindow.setBounds(resolveCapsuleBounds(persistedState.window))
+    return
   }
-}
-
-function resolveCapsuleRuntimeBounds(): Rectangle {
-  const bounds = resolveCapsuleBounds(persistedState.window)
-  if (!capsuleMinimalRuntime || !mainWindow || mainWindow.isDestroyed()) return bounds
-  const current = mainWindow.getBounds()
-  return { ...current, width: capsuleMinimalRuntime.width, height: capsuleMinimalRuntime.height }
+  const workArea = getTargetWorkArea(
+    Math.round(capsuleMinimalRuntime.centerX),
+    Math.round(capsuleMinimalRuntime.centerY)
+  )
+  const bounds = resolveCapsuleMinimalBounds(capsuleMinimalRuntime, workArea)
+  capsuleMinimalRuntime = bounds
+  mainWindow.setBounds(bounds)
 }
 
 function getCapsuleSnapshot(): UsageSnapshot {

@@ -1376,6 +1376,9 @@ body {
 }
 
 .capsule--minimal {
+  --capsule-morph-duration: 180ms;
+  width: max-content;
+  height: max-content;
   flex: none;
   border-radius: 50%;
   clip-path: circle(50% at 50% 50%);
@@ -1391,6 +1394,13 @@ body {
 
 .capsule--minimal::before {
   clip-path: circle(50% at 50% 50%);
+}
+
+.capsule__minimal-viewport {
+  position: relative;
+  transition:
+    width var(--capsule-morph-duration) cubic-bezier(0.22, 0.61, 0.36, 1),
+    height var(--capsule-morph-duration) cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
 .capsule__minimal {
@@ -1417,30 +1427,44 @@ body {
   pointer-events: none;
 }
 
-.capsule__minimal-ring {
+.capsule__minimal-ring-layer {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   z-index: 0;
   pointer-events: none;
-}
-
-.capsule__minimal-ring-track {
   opacity: 1;
+  transition: opacity var(--capsule-morph-duration) ease;
 }
 
-.capsule__minimal-ring-progress {
+.capsule__minimal-ring-exit,
+.capsule__minimal-value-exit {
+  opacity: 0;
+}
+
+@starting-style {
+  .capsule__minimal-ring.is-entering {
+    opacity: 0;
+  }
+}
+
+.capsule__minimal-ring-progress,
+.capsule__minimal-ring-exit-progress {
   opacity: 0.98;
+  transition:
+    stroke-dashoffset var(--capsule-morph-duration) ease,
+    stroke var(--capsule-morph-duration) ease;
 }
 
-.capsule__minimal-value {
-  position: relative;
+.capsule__minimal-text {
+  position: absolute;
   z-index: 1;
   font-weight: 700;
   line-height: 1;
   letter-spacing: -0.2px;
   font-variant-numeric: tabular-nums;
+  transition: opacity var(--capsule-morph-duration) ease;
 }
 
 .capsule--minimal.is-minimal-leaving .capsule__minimal {
@@ -1456,6 +1480,20 @@ body {
 .capsule.is-revealing .capsule__layout {
   animation: capsule-reveal-in 220ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards;
   transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .capsule--minimal {
+    --capsule-morph-duration: 0ms;
+  }
+
+  .capsule__minimal,
+  .capsule--minimal.is-minimal-leaving .capsule__minimal,
+  .capsule.is-collapsing .capsule__layout,
+  .capsule.is-collapsing .capsule__message,
+  .capsule.is-revealing .capsule__layout {
+    animation: none;
+  }
 }
 
 .capsule--minimal.has-update::after,

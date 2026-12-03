@@ -9,7 +9,9 @@ import {
   MAX_REFRESH_INTERVAL_SECONDS,
   MIN_REFRESH_INTERVAL_SECONDS,
   createEmptySnapshot,
+  getMinimalCapsuleSize,
   getMinimalQuotaLayout,
+  type AgentId,
   type AnnouncementState,
   type AppSettings,
   type BroadcastMessage,
@@ -45,7 +47,7 @@ import {
   TicketIcon
 } from './components/icons'
 import { HeartEffect } from './components/HeartEffect'
-import { MinimalCapsule } from './MinimalCapsule'
+import { MinimalCapsuleViewport } from './MinimalCapsuleViewport'
 import { QuotaGroupsCapsule } from './QuotaGroupsCapsule'
 import { PANEL_TAB_MOTION_CLEAR_MS } from './ui-constants'
 import { ApiCapsuleStat, QuotaCard, UsageCard, WindowKeeperStatusCard } from './components/usage'
@@ -199,7 +201,15 @@ function App(): React.JSX.Element {
     pending: false
   })
   // API Key 模式胶囊:今日 token 用量(取 1d 窗口,算缓存命中率与今日用量)
-  const [capsuleToday, setCapsuleToday] = useState<TokenUsageOverview | undefined>(undefined)
+  const capsuleAgentId = snapshot.agentId ?? 'codex'
+  const [capsuleUsage, setCapsuleUsage] = useState<{
+    agentId: AgentId
+    usage: TokenUsageOverview
+  }>()
+  if (capsuleUsage && (capsuleUsage.agentId !== capsuleAgentId || snapshot.authMode !== 'api')) {
+    setCapsuleUsage(undefined)
+  }
+  const capsuleToday = capsuleUsage?.agentId === capsuleAgentId ? capsuleUsage.usage : undefined
   const [settings, setSettings] = useState<AppSettings>({ ...DEFAULT_SETTINGS })
   const [teamAdminAllowed, setTeamAdminAllowed] = useState(false)
   const [islandSnapshot, setIslandSnapshot] = useState<IslandSnapshot>(createEmptyIslandSnapshot)
@@ -530,16 +540,16 @@ function App(): React.JSX.Element {
       .getTokenUsage('1d')
       .then((result) => {
         if (!cancelled) {
-          setCapsuleToday(result)
+          setCapsuleUsage({ agentId: capsuleAgentId, usage: result })
         }
       })
       .catch(() => {
-        // 拉取失败:胶囊回退显示 '--'
+        // 同一 Agent 刷新失败时仍可显示它上次成功读取的用量。
       })
     return () => {
       cancelled = true
     }
-  }, [windowRole, snapshot.authMode, snapshot.generatedAt])
+  }, [windowRole, capsuleAgentId, snapshot.authMode, snapshot.generatedAt])
 
   const copy = COPY[settings.locale]
   const teamIdentity = parseTeamIdentity(settings.teamGroup)
@@ -1076,22 +1086,6 @@ function App(): React.JSX.Element {
     }, CAPSULE_MINIMAL_TRIGGER_MS)
     return () => window.clearTimeout(timer)
   }, [canEnterMinimal])
-
-  useLayoutEffect(() => {
-    if (minimalStage !== 'minimal') return
-    let active = true
-    void window.codexStatus
-      .setCapsuleMinimal({
-        enabled: true,
-        size: { width: minimalDiameter, height: minimalDiameter }
-      })
-      .catch(() => {
-        if (active) void exitCapsuleMinimal()
-      })
-    return () => {
-      active = false
-    }
-  }, [minimalStage, minimalDiameter])
 
   useEffect(() => {
     if (!ready || windowRole !== 'capsule') return
@@ -1634,11 +1628,7 @@ function App(): React.JSX.Element {
                 : undefined
             }
             className={capsuleClassName}
-            style={
-              showMinimalBall
-                ? { ...capsuleProgressStyle, width: minimalDiameter, height: minimalDiameter }
-                : capsuleProgressStyle
-            }
+            style={capsuleProgressStyle}
             onKeyDown={handleCapsuleKeyDown}
             onLostPointerCapture={handleCapsulePointerCancel}
             onPointerCancel={handleCapsulePointerCancel}
@@ -1652,7 +1642,11 @@ function App(): React.JSX.Element {
           >
             <span className="capsule__deco" aria-hidden="true" />
             {showMinimalBall ? (
-              <MinimalCapsule
+              <MinimalCapsuleViewport
+                sourceKey={capsuleAgentId}
+                anchorSize={getMinimalCapsuleSize(minimalBaseSize, 2)}
+                leaving={minimalStage === 'expanding'}
+                onResizeError={exitCapsuleMinimal}
                 theme={settings.theme}
                 valueText={minimalValueText}
                 valueColor={minimalValueColor}

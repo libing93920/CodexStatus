@@ -185,6 +185,7 @@ async function runCodexMinimalQuotas(empty) {
     await evaluate("document.querySelectorAll('.capsule__minimal-ring-inactive').length"),
     0
   )
+  await verifyMinimalApiAgentSwitch(apiSnapshot)
   const subscription = {
     ...apiSnapshot,
     authMode: 'chatgpt',
@@ -213,6 +214,33 @@ async function runCodexMinimalQuotas(empty) {
   window.destroy()
   window = undefined
   console.log('PASS Codex minimal mode switches from API tokens to remaining quota in period order')
+}
+
+async function verifyMinimalApiAgentSwitch(snapshot) {
+  const value = "document.querySelector('.capsule__minimal-value')?.textContent"
+  const refresh = { ...snapshot, generatedAt: '2027-01-15T10:00:00Z' }
+  await evaluate(`window.pendingUsage = [];
+    window.codexStatus.getTokenUsage = () => new Promise((resolve) => pendingUsage.push(resolve));
+    window.finishUsage = (index, total) => pendingUsage[index]({
+      available: true, totals: { total, input: 0, cachedInput: 0 }
+    });
+    memoryFixture.emit('snapshot', ${JSON.stringify(refresh)})`)
+  await waitFor('pendingUsage.length === 1')
+  await evaluate('finishUsage(0, 42)')
+  await waitFor(`${value} === '42'`)
+
+  const next = { ...refresh, generatedAt: '2027-01-15T11:00:00Z' }
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(next)})`)
+  await waitFor('pendingUsage.length === 2')
+  assert.equal(await evaluate(value), '42', 'same-agent refresh keeps the last reading')
+  await evaluate(
+    `memoryFixture.emit('snapshot', ${JSON.stringify({ ...next, agentId: 'claude' })})`
+  )
+  await waitFor(`pendingUsage.length === 3 && ${value} === '--'`)
+  await evaluate('finishUsage(1, 99)')
+  assert.equal(await evaluate(value), '--', 'late result belongs to the previous agent')
+  await evaluate('finishUsage(2, 0)')
+  await waitFor(`${value} === '0'`)
 }
 
 async function assertMinimalQuota(value, size, offsets, inactiveCount = 0) {

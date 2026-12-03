@@ -229,12 +229,44 @@ async function verifyPersistPhase(api, window, screen) {
   await api.setCapsuleMinimal({ enabled: false })
   await waitForBounds(window, restored.bounds)
   await assertWindowVisibleAndInside(window, screen)
+  await verifyMinimalWindowAnchor(api, window, screen)
   await delay(500)
   return {
     horizontal: `${horizontal.bounds.width}x${horizontal.bounds.height}`,
     left: `${left.bounds.width}x${left.bounds.height}`,
     right: `${right.bounds.width}x${right.bounds.height}`
   }
+}
+
+async function verifyMinimalWindowAnchor(api, window, screen) {
+  const area = screen.getPrimaryDisplay().workArea
+  window.setPosition(area.x, area.y)
+  await waitUntil(async () => {
+    const { window: position } = await api.bootstrap()
+    return position.x === area.x && position.y === area.y
+  })
+  const full = window.getBounds()
+  const centerX = full.x + Math.max(full.width, 50) / 2
+  const centerY = full.y + Math.max(full.height, 50) / 2
+  for (const size of [40, 50, 40]) {
+    await api.setCapsuleMinimal({
+      enabled: true,
+      size: { width: size, height: size },
+      anchorSize: 50
+    })
+    await waitForBounds(window, { width: size, height: size })
+    const bounds = window.getContentBounds()
+    assert.ok(Math.abs(bounds.x + bounds.width / 2 - centerX) <= 1)
+    assert.ok(Math.abs(bounds.y + bounds.height / 2 - centerY) <= 1)
+    const { window: saved } = await api.bootstrap()
+    assert.deepEqual(
+      [saved.x, saved.y],
+      [full.x, full.y],
+      'minimal resizing preserves the full capsule position'
+    )
+  }
+  await api.setCapsuleMinimal({ enabled: false })
+  assert.deepEqual(await waitForBounds(window, full), full)
 }
 
 async function verifyResizeDuringOrbDrag(api, window, screen) {

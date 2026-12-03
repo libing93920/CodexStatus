@@ -19,7 +19,7 @@
     "test:panel-open": "node scripts/run-with-test-scratch.mjs --test scripts/panel-open-flicker.test.mjs",
     "test:renderer-memory": "node scripts/run-with-test-scratch.mjs --electron scripts/renderer-memory.test.mjs",
     "test:cockpit": "node scripts/run-with-test-scratch.mjs --electron scripts/cockpit-animation.test.mjs",
-    "test:minimal": "node scripts/run-with-test-scratch.mjs scripts/run-capsule-minimal-tests.mjs",
+    "test:minimal": "node scripts/run-with-test-scratch.mjs scripts/run-capsule-minimal-tests.mjs && node scripts/run-with-test-scratch.mjs --electron scripts/capsule-minimal-motion.test.mjs",
     "test:capsule-multi": "npm run build && node scripts/run-with-test-scratch.mjs scripts/capsule-multi-window.test.mjs",
     "test:island": "npm run build && node scripts/run-with-test-scratch.mjs scripts/run-island-window-tests.mjs",
     "test:island-settings": "node scripts/run-with-test-scratch.mjs --electron scripts/island-settings.test.mjs",

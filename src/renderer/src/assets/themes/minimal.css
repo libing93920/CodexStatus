@@ -85,7 +85,7 @@
   mix-blend-mode: normal;
 }
 
-[data-theme='poster'] .capsule--minimal .capsule__minimal-value {
+[data-theme='poster'] .capsule--minimal .capsule__minimal-text {
   font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
   font-weight: 700;
   text-shadow: none;

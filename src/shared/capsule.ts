@@ -387,6 +387,7 @@ export interface CapsuleDragMovePayload {
 export interface CapsuleMinimalPayload {
   enabled: boolean
   size?: { width: number; height: number }
+  anchorSize?: number
 }
 
 export type RendererCommandPayload =
