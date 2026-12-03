@@ -9,7 +9,7 @@ import {
   MAX_REFRESH_INTERVAL_SECONDS,
   MIN_REFRESH_INTERVAL_SECONDS,
   createEmptySnapshot,
-  getMinimalCapsuleSize,
+  getMinimalQuotaLayout,
   type AnnouncementState,
   type AppSettings,
   type BroadcastMessage,
@@ -611,7 +611,8 @@ function App(): React.JSX.Element {
         )
       : rateLimitWindows[0]
   // Antigravity 只有明确的 5h 或 7d 窗口才使用胶囊周期标签。
-  const selectedWindowMinutes = displayedRateLimit?.windowMinutes
+  const selectedWindowMinutes =
+    displayedRateLimit && quotaWindowMinutes(displayedRateLimit, snapshot.agentId)
   const hasCapsuleWindowBadge = !isAntigravity || isCapsuleQuotaPeriod(selectedWindowMinutes)
   const hasHoverQuota =
     snapshot.agentId === 'antigravity'
@@ -946,7 +947,10 @@ function App(): React.JSX.Element {
               (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity) ||
               a.id.localeCompare(b.id)
           )
-  const minimalDiameter = getMinimalCapsuleSize(minimalBaseSize, minimalQuotaWindows.length)
+  const { size: minimalDiameter, weeklyOnly } = getMinimalQuotaLayout(
+    minimalBaseSize,
+    minimalQuotaWindows
+  )
   const minimalValueText = isApiMode
     ? apiTokenText
     : minimalRemainingPercent === undefined
@@ -1654,6 +1658,7 @@ function App(): React.JSX.Element {
                 valueColor={minimalValueColor}
                 valueFontSize={adjustedMinimalValueFont}
                 quotaWindows={minimalQuotaWindows}
+                weeklyOnly={weeklyOnly}
                 size={minimalDiameter}
                 isApiMode={isApiMode}
               />

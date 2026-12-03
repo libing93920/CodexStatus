@@ -8,6 +8,7 @@ import {
 
 const QUOTA_STROKE_WIDTH = 3.75
 const WEEKLY_STROKE_WIDTH = 4.75
+const INACTIVE_STROKE_WIDTH = 2
 const MINIMAL_RING_GAP = 2.75
 const MINIMAL_RING_EDGE_INSET = 0.5
 const MINIMAL_RING_CLEAR_RADIUS = 13
@@ -28,6 +29,7 @@ export interface MinimalCapsuleProps {
     'id' | 'windowMinutes' | 'remainingPercent'
   >[]
   size: number
+  weeklyOnly: boolean
   isApiMode: boolean
 }
 
@@ -71,8 +73,9 @@ function resolveMeasuredFontSize(
 function MinimalQuotaRings({
   quotaWindows,
   size,
-  theme
-}: Pick<MinimalCapsuleProps, 'quotaWindows' | 'size' | 'theme'>): JSX.Element {
+  theme,
+  weeklyOnly
+}: Pick<MinimalCapsuleProps, 'quotaWindows' | 'size' | 'theme' | 'weeklyOnly'>): JSX.Element {
   const windows: MinimalCapsuleProps['quotaWindows'] = quotaWindows.length
     ? quotaWindows
     : [{ id: 'empty' }]
@@ -80,9 +83,11 @@ function MinimalQuotaRings({
   const widths = windows.map((window) =>
     window.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
   )
+  // 预留 5h 的位置，周环在短周期额度消失或恢复时仍落在同一条轨道上。
+  if (weeklyOnly) widths.unshift(QUOTA_STROKE_WIDTH)
   const bandWidth = widths.reduce(
     (sum, width) => sum + width,
-    (windows.length - 1) * MINIMAL_RING_GAP
+    (widths.length - 1) * MINIMAL_RING_GAP
   )
   const outerLimit = center - MINIMAL_RING_EDGE_INSET
   // 达到窗口尺寸上限时，环宽和净间隙一起等比收缩，中央仍留给数字。
@@ -104,9 +109,17 @@ function MinimalQuotaRings({
       aria-hidden="true"
     >
       <g transform={`translate(${center} ${center}) rotate(-90)`} fill="none">
+        {weeklyOnly && (
+          <circle
+            className="capsule__minimal-ring-inactive"
+            r={rings[0].radius}
+            stroke="rgba(128, 128, 128, 0.4)"
+            strokeWidth={INACTIVE_STROKE_WIDTH * scale}
+          />
+        )}
         {windows.map((window, index) => {
           const progress = clampProgressPercent(window.remainingPercent) ?? 0
-          const { radius, width } = rings[index]
+          const { radius, width } = rings[weeklyOnly ? index + 1 : index]
           return (
             <g key={window.id} strokeWidth={width}>
               <circle
@@ -138,6 +151,7 @@ export function MinimalCapsule({
   valueFontSize,
   quotaWindows,
   size,
+  weeklyOnly,
   isApiMode
 }: MinimalCapsuleProps): JSX.Element {
   const valueRef = useRef<HTMLSpanElement | null>(null)
@@ -164,12 +178,17 @@ export function MinimalCapsule({
   }, [isApiMode, theme, valueFontSize, valueText])
 
   // 100 是唯一的三位额度数值，略收字宽给内环留白。
-  const compactNumber = !isApiMode && quotaWindows.length > 1 && valueText === '100'
+  const compactNumber = !isApiMode && (quotaWindows.length > 1 || weeklyOnly) && valueText === '100'
   return (
     <div className="capsule__minimal" aria-hidden="true" style={{ color: valueColor }}>
       <span className="capsule__minimal-deco" />
       {!isApiMode ? (
-        <MinimalQuotaRings quotaWindows={quotaWindows} size={size} theme={theme} />
+        <MinimalQuotaRings
+          quotaWindows={quotaWindows}
+          size={size}
+          theme={theme}
+          weeklyOnly={weeklyOnly}
+        />
       ) : null}
       <span
         ref={valueRef}

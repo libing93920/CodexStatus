@@ -18,7 +18,11 @@ import {
   type ActivityBoard,
   type WorkCalendarStatus
 } from './activity.ts'
-import { DEFAULT_CAPSULE_CONTENT_MODE, normalizeCapsuleContentMode } from './capsule-quota.ts'
+import {
+  DEFAULT_CAPSULE_CONTENT_MODE,
+  WEEKLY_QUOTA_MINUTES,
+  normalizeCapsuleContentMode
+} from './capsule-quota.ts'
 
 export type PercentageMode = 'remaining' | 'used'
 export type RefreshMode = 'auto' | 'manual'
@@ -527,6 +531,14 @@ const MINIMAL_RING_DIAMETER_STEP = 10
 export function getMinimalCapsuleSize(baseSize: number, ringCount: number): number {
   const extraDiameter = Math.max(0, ringCount - 1) * MINIMAL_RING_DIAMETER_STEP
   return Math.min(CAPSULE_MINIMAL_MAX_SIZE, baseSize + extraDiameter)
+}
+
+export function getMinimalQuotaLayout(
+  baseSize: number,
+  windows: readonly Pick<RateLimitWindowSnapshot, 'windowMinutes'>[]
+): { size: number; weeklyOnly: boolean } {
+  const weeklyOnly = windows.length === 1 && windows[0].windowMinutes === WEEKLY_QUOTA_MINUTES
+  return { size: getMinimalCapsuleSize(baseSize, weeklyOnly ? 2 : windows.length), weeklyOnly }
 }
 
 export const CAPSULE_MINIMAL_TRIGGER_MS = 3000

@@ -30,6 +30,7 @@ async function inspectMinimalWindows(window) {
       const capsule = sample.querySelector('.capsule');
       const ball = sample.querySelector('.capsule__minimal');
       const ringSvg = sample.querySelector('.capsule__minimal-ring');
+      const inactive = sample.querySelector('.capsule__minimal-ring-inactive');
       const progressCircles = [...sample.querySelectorAll('.capsule__minimal-ring-progress')];
       const tracks = sample.querySelectorAll('.capsule__minimal-ring-track');
       const value = sample.querySelector('.capsule__minimal-value');
@@ -44,6 +45,13 @@ async function inspectMinimalWindows(window) {
         theme: sample.dataset.theme,
         state: sample.dataset.state,
         isApiMode: sample.dataset.api === 'true',
+        weeklyOnly: sample.dataset.periods === '10080',
+        inactive: inactive ? {
+          radius: Number(inactive.getAttribute('r')),
+          strokeWidth: parseFloat(getComputedStyle(inactive).strokeWidth),
+          stroke: getComputedStyle(inactive).stroke,
+          dash: getComputedStyle(inactive).strokeDasharray
+        } : undefined,
         expectedProgress: sample.dataset.progress
           ? sample.dataset.progress.split(',').map(Number)
           : [],
@@ -125,8 +133,9 @@ async function measureTextInk(window, samples) {
   const sy = height / viewport.height
   const before = visible.toBitmap()
   const after = hidden.toBitmap()
-  for (const { text, ball, rings, state } of samples) {
-    if (!rings.length || text.cornerRadius <= rings[0].radius - rings[0].strokeWidth / 2 - 0.5)
+  for (const { text, ball, rings, inactive, state } of samples) {
+    const innerRing = inactive ?? rings[0]
+    if (!innerRing || text.cornerRadius <= innerRing.radius - innerRing.strokeWidth / 2 - 0.5)
       continue
     // 文本矩形包含字形四角的空白。仅当矩形靠近环时，检查实际绘制的笔画。
     const x0 = Math.max(0, Math.floor((text.centerX - ball.width / 2) * sx))
@@ -154,6 +163,14 @@ async function measureTextInk(window, samples) {
 
 function assertQuotaRings(entry) {
   const name = `${entry.theme}/${entry.state}`
+  if (entry.weeklyOnly) {
+    assert.equal(entry.ball.width, 50, name)
+    assert.equal(entry.inactive?.strokeWidth, 2, name)
+    assert.equal(entry.inactive.stroke, 'rgba(128, 128, 128, 0.4)', name)
+    assert.equal(entry.inactive.dash, 'none', name)
+  } else {
+    assert.equal(entry.inactive, undefined, name)
+  }
   if (entry.isApiMode) {
     assert.equal(entry.ringSize, undefined, name)
     assert.equal(entry.rings.length, 0, name)
@@ -252,7 +269,7 @@ async function verifyMinimalWindows() {
         entry.theme
       )
       assert.match(entry.ballStyle.clipPath, /circle\(50%/, entry.theme)
-      if (entry.expectedProgress.length <= 1) {
+      if (entry.expectedProgress.length <= 1 && !entry.weeklyOnly) {
         assert.deepEqual(
           entry.badge,
           { top: '1px', right: '1px', width: '6px', height: '6px' },
@@ -260,7 +277,7 @@ async function verifyMinimalWindows() {
         )
       }
       assert.ok(entry.text.width > 0 && entry.text.height > 0, entry.theme)
-      const innerRing = entry.rings[0]
+      const innerRing = entry.inactive ?? entry.rings[0]
       assert.ok(
         entry.text.cornerRadius <= (entry.isApiMode ? 18.5 : MAX_MINIMAL_TEXT_CORNER_RADIUS) &&
           (entry.isApiMode ||
@@ -311,7 +328,12 @@ async function verifyMinimalWindows() {
     const clearGap =
       outerRing.radius - innerRing.radius - (outerRing.strokeWidth + innerRing.strokeWidth) / 2
     assert.deepEqual([innerRing.strokeWidth, clearGap, outerRing.strokeWidth], [3.75, 2.75, 4.75])
-    assert.equal(singleQuota.rings[0].strokeWidth, outerRing.strokeWidth)
+    assert.equal(singleQuota.rings[0].strokeWidth, innerRing.strokeWidth)
+    for (const sample of inspected.filter((entry) => entry.weeklyOnly)) {
+      assert.equal(sample.inactive.radius, innerRing.radius)
+      assert.equal(sample.rings[0].radius, outerRing.radius)
+      assert.equal(sample.rings[0].strokeWidth, outerRing.strokeWidth)
+    }
     const fullQuota = inspected.find((entry) => entry.state === 'double-full')
     const fullSingleQuota = inspected.find(
       (entry) => entry.theme === 'midnight' && entry.state === '100'
@@ -339,7 +361,7 @@ async function verifyMinimalWindows() {
       apiSamples.every((entry) => entry.text.fontSize <= 14),
       'API minimal font must use the production compact size'
     )
-    assert.equal(inspected.length, THEMES.length * 2 + 14)
+    assert.equal(inspected.length, THEMES.length * 2 + 17)
     assert.deepEqual(new Set(inspected.map((entry) => entry.theme)), new Set(THEMES))
     const capsule = window.webContents
     const badgeColors = await capsule.executeJavaScript(`(() => {

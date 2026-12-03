@@ -6,7 +6,7 @@ import './capsule-minimal-preview.css'
 import {
   CAPSULE_MINIMAL_WINDOW_SIZE,
   THEME_IDS,
-  getMinimalCapsuleSize,
+  getMinimalQuotaLayout,
   type ThemeId
 } from '../src/shared/capsule'
 import { MinimalCapsule } from '../src/renderer/src/MinimalCapsule'
@@ -26,11 +26,14 @@ interface PreviewCase {
 }
 
 const previewCases: PreviewCase[] = [
+  { theme: 'midnight', state: 'weekly-99', remaining: [99], periods: [WEEKLY_QUOTA_MINUTES] },
+  { theme: 'midnight', state: 'weekly-100', remaining: [100], periods: [WEEKLY_QUOTA_MINUTES] },
+  { theme: 'midnight', state: 'short-exhausted', remaining: [0, 99] },
   { theme: 'midnight', state: 'double-short-low', remaining: [18, 86] },
   { theme: 'midnight', state: 'double-72-25', remaining: [72, 25] },
   { theme: 'poster', state: 'double-edge', remaining: [100, 0] },
   { theme: 'cyber', state: 'triple', remaining: [80, 50, 10] },
-  { theme: 'midnight', state: 'single-25', remaining: [25], periods: [WEEKLY_QUOTA_MINUTES] },
+  { theme: 'midnight', state: 'single-25', remaining: [25] },
   { theme: 'midnight', state: 'double-full', remaining: [100, 100] },
   { theme: 'inksong', state: 'double-full', remaining: [100, 100] },
   ...THEME_IDS.flatMap((theme) => [
@@ -38,7 +41,7 @@ const previewCases: PreviewCase[] = [
     { theme, state: '0', remaining: [0] }
   ]),
   { theme: 'midnight', state: '72', remaining: [72] },
-  { theme: 'poster', state: '5', remaining: [5] },
+  { theme: 'poster', state: 'weekly-5', remaining: [5], periods: [WEEKLY_QUOTA_MINUTES] },
   { theme: 'memphis', state: '50', remaining: [50] },
   { theme: 'inksong', state: 'empty', remaining: [] },
   {
@@ -63,21 +66,30 @@ function PreviewSample({
   const valueText = isApiMode ? formatCompactTokensDisplay(tokens, 'zh-CN') : String(lowest ?? '--')
   const base = CAPSULE_MINIMAL_WINDOW_SIZE.width
   const fontSize = fitFontSize(valueText, Math.round(base * 0.36), base - 8)
-  const size = getMinimalCapsuleSize(base, remaining.length)
-  const label =
-    remaining.length === 2 ? `5h ${remaining[0]}% · 周 ${remaining[1]}%` : `${theme} · ${state}`
+  const quotaWindows = remaining.map((remainingPercent, index) => ({
+    id: String(index),
+    windowMinutes: periods[index],
+    remainingPercent
+  }))
+  const { size, weeklyOnly } = getMinimalQuotaLayout(base, quotaWindows)
+  const label = weeklyOnly
+    ? `仅周额度 ${remaining[0]}%`
+    : remaining.length === 2
+      ? `5h ${remaining[0]}% · 周 ${remaining[1]}%`
+      : `${theme} · ${state}`
   return (
     <div
       className="minimal-preview__sample"
       data-api={isApiMode}
       data-progress={remaining.join(',')}
+      data-periods={quotaWindows.map((window) => window.windowMinutes).join(',')}
       data-size={size}
       data-state={state}
       data-theme={theme}
       id={`sample-${theme}-${state}`}
     >
       <section
-        className={`capsule capsule--capsule capsule--minimal${remaining.length <= 1 ? ' has-update' : ''}`}
+        className={`capsule capsule--capsule capsule--minimal${remaining.length <= 1 && !weeklyOnly ? ' has-update' : ''}`}
         role="button"
         style={{ width: size, height: size }}
       >
@@ -86,11 +98,8 @@ function PreviewSample({
           valueText={valueText}
           valueColor={isApiMode ? undefined : resolveMinimalMetricColor(lowest, theme)}
           valueFontSize={theme === 'memphis' && !isApiMode ? Math.min(fontSize, 12) : fontSize}
-          quotaWindows={remaining.map((remainingPercent, index) => ({
-            id: String(index),
-            windowMinutes: periods[index],
-            remainingPercent
-          }))}
+          quotaWindows={quotaWindows}
+          weeklyOnly={weeklyOnly}
           size={size}
           isApiMode={isApiMode}
         />

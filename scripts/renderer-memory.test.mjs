@@ -85,6 +85,7 @@ async function collectQuotaFixtures() {
   }
   return {
     mixed: await collect([thirdParty, group('Gemini', 50, 40)]),
+    weekly99: await collect([thirdParty, group('Gemini', 50, 99)]),
     empty: await collect([thirdParty]),
     exhausted: await collect([thirdParty, group('Gemini', 0, 40)]),
     reversed: await collect([thirdParty, group('Gemini', 10, 40)]),
@@ -120,7 +121,7 @@ async function assertQuotaRows(row, label, value) {
 }
 
 async function runAntigravityQuotaDisplays() {
-  const { mixed, empty, exhausted, reversed, shortOnly, unknownCycles } =
+  const { mixed, weekly99, empty, exhausted, reversed, shortOnly, unknownCycles } =
     await collectQuotaFixtures()
   const snapshot = encodeURIComponent(JSON.stringify(mixed))
 
@@ -152,12 +153,12 @@ async function runAntigravityQuotaDisplays() {
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(exhausted)})`)
   await assertMinimalQuota('0', 50, [100, 60])
   const timedSnapshot = expireAntigravityQuotaSnapshot(
-    { ...mixed, antigravityFreshUntilMs: CAPSULE_NOW_MS + 3 * 60 * 60 * 1000 },
+    { ...weekly99, antigravityFreshUntilMs: CAPSULE_NOW_MS + 3 * 60 * 60 * 1000 },
     CAPSULE_NOW_MS + 60 * 60 * 1000
   )
   await evaluate(`memoryFixture.setNow(${CAPSULE_NOW_MS + 60 * 60 * 1000}); memoryFixture.tick(1)`)
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(timedSnapshot)})`)
-  await assertMinimalQuota('40', 40, [60])
+  await assertMinimalQuota('99', 50, [1], 1)
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(shortOnly)})`)
   await assertMinimalQuota('25', 40, [75])
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(empty)})`)
@@ -180,11 +181,15 @@ async function runCodexMinimalQuotas(empty) {
   await waitFor("document.querySelector('.capsule__minimal-value')?.textContent === '--'", 250)
   await waitFor('memoryFixture.capsuleMinimalPayloads.at(-1)?.size?.width === 40')
   assert.equal(await evaluate("document.querySelectorAll('.capsule__minimal-ring').length"), 0)
+  assert.equal(
+    await evaluate("document.querySelectorAll('.capsule__minimal-ring-inactive').length"),
+    0
+  )
   const subscription = {
     ...apiSnapshot,
     authMode: 'chatgpt',
     rateLimits: [
-      { id: 'secondary', label: 'secondary', remainingPercent: 72, usedPercent: 28 },
+      { id: 'secondary', label: 'secondary', remainingPercent: 99, usedPercent: 1 },
       { id: 'primary', label: '5h', windowMinutes: 300, remainingPercent: 18, usedPercent: 82 }
     ]
   }
@@ -193,13 +198,24 @@ async function runCodexMinimalQuotas(empty) {
     memoryFixture.emit('preferences', payload);
     memoryFixture.emit('snapshot', ${JSON.stringify(subscription)});
   })`)
-  await assertMinimalQuota('18', 50, [82, 28])
+  await assertMinimalQuota('18', 50, [82, 1])
+  const [weekly, short] = subscription.rateLimits
+  const weeklyOnly = {
+    ...subscription,
+    rateLimits: [weekly, { ...short, remainingPercent: undefined, usedPercent: undefined }]
+  }
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(weeklyOnly)})`)
+  await assertMinimalQuota('99', 50, [1], 1)
+  assert.match(
+    await evaluate("document.querySelector('.capsule').getAttribute('aria-label')"),
+    /99%.*7d/
+  )
   window.destroy()
   window = undefined
   console.log('PASS Codex minimal mode switches from API tokens to remaining quota in period order')
 }
 
-async function assertMinimalQuota(value, size, offsets) {
+async function assertMinimalQuota(value, size, offsets, inactiveCount = 0) {
   await waitFor(
     `document.querySelector('.capsule__minimal-value')?.textContent === ${JSON.stringify(value)}`
   )
@@ -214,6 +230,10 @@ async function assertMinimalQuota(value, size, offsets) {
       offset: Number(ring.getAttribute('stroke-dashoffset'))
     }))`),
     offsets.map((offset) => ({ pathLength: '100', offset }))
+  )
+  assert.equal(
+    await evaluate("document.querySelectorAll('.capsule__minimal-ring-inactive').length"),
+    inactiveCount
   )
 }
 
