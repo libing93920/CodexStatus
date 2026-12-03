@@ -238,18 +238,23 @@ async function verifyPersistPhase(api, window, screen) {
 
 async function verifyVerticalFiveHourOnly(api, window) {
   const quotaFile = process.env.ANTIGRAVITY_QUOTA_FILE
-  const initialSettings = await api.bootstrap()
-  await api.updateSettings({ theme: 'cyber' })
+  const { settings } = await api.bootstrap()
   await writeFile(quotaFile, antigravityFixture('5h'), 'utf8')
   await api.refreshStatus()
-  const wide = await waitForMeasuredCapsule(window, true, '5h-only')
-  assert.ok(
-    wide.bounds.width > 56,
-    `Cyber theme 5h 100% should expand beyond minimum orb width: ${wide.bounds.width}px`
-  )
+  for (const theme of ['cyber', 'memphis']) {
+    await api.updateSettings({ theme })
+    await waitUntil(() =>
+      window.webContents.executeJavaScript(
+        `document.querySelector('.app-shell--capsule')?.dataset.theme === ${JSON.stringify(theme)}`
+      )
+    )
+    const compact = await waitForMeasuredCapsule(window, true, '5h-only')
+    const textWidth = compact.groups[1].fiveHour.range.width
+    assert.ok(textWidth <= compact.bounds.width - 2, `${theme}: 5h 100% uses ${textWidth}px`)
+  }
+  await api.updateSettings({ theme: settings.theme })
   await writeFile(quotaFile, antigravityFixture(), 'utf8')
   await api.refreshStatus()
-  await api.updateSettings({ theme: initialSettings.settings.theme })
   await waitForMeasuredCapsule(window, true)
 }
 

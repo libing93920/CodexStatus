@@ -76,10 +76,13 @@ export async function waitForMeasuredCapsule(window, vertical, antigravityMode =
         `Horizontal capsule should be about 38px tall, got ${layout.sectionSize.height}px`
       )
     } else {
-      assert.ok(
-        bounds.width >= 56,
-        `Orb capsule width should be at least 56px, got ${bounds.width}px`
-      )
+      assert.equal(bounds.width, 50, 'Docked capsule keeps its original width')
+      if (antigravityMode === 'weekly-only')
+        assert.equal(
+          bounds.height,
+          110,
+          'Two weekly values and one 5h value fit the original height'
+        )
     }
     return { ...layout, bounds }
   })
@@ -138,17 +141,17 @@ function assertGroupLayout(layout, vertical) {
     assert.notEqual(antigravity.left, '0px', 'Horizontal separator must use its vertical edge')
   }
   const axis = vertical ? 'x' : 'y'
-  const iconSize = vertical ? 18 : 16
+  const iconSize = vertical ? 12 : 16
   for (const group of layout.groups) {
     assertCentered(group, group.icon, axis, 'icon')
     assert.equal(group.icon.width, iconSize)
     assert.equal(group.icon.height, iconSize)
     if (group.weekly) {
-      assert.equal(group.weekly.fontSize, vertical ? 18 : 15)
+      assert.equal(group.weekly.fontSize, 15)
       assertCentered(group, group.weekly.box, axis, 'weekly value')
     }
     if (group.fiveHour) {
-      assert.equal(group.fiveHour.fontSize, vertical ? 14 : 12)
+      assert.equal(group.fiveHour.fontSize, 12)
       assertCentered(group, group.fiveHour.box, axis, '5h value')
     }
     if (!vertical && group.weekly && group.fiveHour)

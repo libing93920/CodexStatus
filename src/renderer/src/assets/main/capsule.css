@@ -1344,21 +1344,18 @@ body {
 }
 
 .capsule__quota-groups.is-vertical {
-  --quota-weekly-size: 18px;
-  --quota-five-hour-size: 14px;
-  /* 单独的 5h 标签与 100% 可能宽于常规贴边尺寸。 */
-  min-width: 56px;
+  width: 50px;
   flex-direction: column;
   align-items: stretch;
   gap: 0;
-  padding: 7px 5px;
+  padding: 4px;
 }
 
 .capsule__quota-groups.is-vertical .capsule__quota-group {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   padding: 4px 0;
 }
 
@@ -1369,8 +1366,13 @@ body {
 }
 
 .capsule__quota-groups.is-vertical .capsule__quota-icon {
-  width: 18px;
-  height: 18px;
+  width: 12px;
+  height: 12px;
+}
+
+/* 只有 5h 时整行包含周期标记，系统字体能在 50px 内放下 5h 100%。 */
+.capsule__quota-groups.is-vertical .capsule__quota-icon + .capsule__quota-five-hour {
+  font-family: 'Segoe UI', system-ui, sans-serif;
 }
 
 .capsule--minimal {
