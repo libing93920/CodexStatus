@@ -5,15 +5,13 @@ import { runInNewContext } from 'node:vm'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
-import {
-  clampProgressPercent,
-  resolveMetricColor,
-  resolveMinimalMetricColor
-} from '../src/renderer/src/minimal-quota.ts'
+import * as minimalQuota from '../src/renderer/src/minimal-quota.ts'
 import {
   formatCompactTokens,
   formatCompactTokensDisplay
 } from '../src/renderer/src/compact-tokens.ts'
+
+const { clampProgressPercent, resolveMetricColor, resolveMinimalMetricColor } = minimalQuota
 
 test('极简额度环限制剩余百分比边界', () => {
   assert.equal(clampProgressPercent(undefined), undefined)
@@ -154,7 +152,7 @@ test('胶囊悬浮提示保留 Codex 原周期，并按已知周期汇总 Antigr
         createEmptySnapshot: () => snapshot,
         DEFAULT_SETTINGS: { theme: 'midnight' }
       },
-      './minimal-quota': { resolveMinimalMetricColor },
+      './minimal-quota': minimalQuota,
       './capsule-hover.css': {}
     }
     runInNewContext(outputText, { exports, require: (name) => modules[name] })

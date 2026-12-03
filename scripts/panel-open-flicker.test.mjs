@@ -478,8 +478,15 @@ test('灵动岛设置不受额度监控工具切换影响', () => {
   assert.doesNotMatch(section, /\{isCodex \? \(\s*<IslandSettingsCard/)
 })
 
-test('Window Keeper 只在 Codex ChatGPT 且存在 5h 窗口时显示', () => {
-  assert.match(appSource, /^const FIVE_HOUR_QUOTA_MINUTES = 5 \* 60$/m)
+test('Window Keeper 只在 Codex ChatGPT 且存在 5h 窗口时显示', async () => {
+  const quotaSource = await readFile(
+    new URL('../src/renderer/src/minimal-quota.ts', import.meta.url),
+    'utf8'
+  )
+  assert.match(
+    normalizeLineEndings(quotaSource),
+    /^export const FIVE_HOUR_QUOTA_MINUTES = 5 \* 60$/m
+  )
   assert.match(
     appSource,
     /const hasFiveHourWindow = snapshot\.rateLimits\.some\(\s*\(windowState\) => windowState\.windowMinutes === FIVE_HOUR_QUOTA_MINUTES\s*\)/

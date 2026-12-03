@@ -29,9 +29,9 @@ async function inspectMinimalWindows(window) {
     return [...document.querySelectorAll('.minimal-preview__sample')].map((sample) => {
       const capsule = sample.querySelector('.capsule');
       const ball = sample.querySelector('.capsule__minimal');
-      const ring = sample.querySelector('.capsule__minimal-ring');
-      const ringTrack = sample.querySelector('.capsule__minimal-ring-track');
-      const ringProgress = sample.querySelector('.capsule__minimal-ring-progress');
+      const ringSvg = sample.querySelector('.capsule__minimal-ring');
+      const progressCircles = [...sample.querySelectorAll('.capsule__minimal-ring-progress')];
+      const tracks = sample.querySelectorAll('.capsule__minimal-ring-track');
       const value = sample.querySelector('.capsule__minimal-value');
       const range = document.createRange();
       range.selectNodeContents(value);
@@ -43,23 +43,31 @@ async function inspectMinimalWindows(window) {
         theme: sample.dataset.theme,
         state: sample.dataset.state,
         isApiMode: sample.dataset.api === 'true',
+        expectedProgress: sample.dataset.progress
+          ? sample.dataset.progress.split(',').map(Number)
+          : [],
+        expectedSize: Number(sample.dataset.size),
         capsule: { width: capsule.getBoundingClientRect().width, height: capsule.getBoundingClientRect().height },
         ball: { width: ball.getBoundingClientRect().width, height: ball.getBoundingClientRect().height },
-        ring: ring
-          ? { width: ring.getBoundingClientRect().width, height: ring.getBoundingClientRect().height }
-          : undefined,
-        ringTrack: ringTrack
-          ? {
-              stroke: getComputedStyle(ringTrack).stroke,
-              opacity: getComputedStyle(ringTrack).opacity
-            }
-          : undefined,
-        ringProgress: ringProgress
-          ? {
-              stroke: getComputedStyle(ringProgress).stroke,
-              opacity: getComputedStyle(ringProgress).opacity
-            }
-          : undefined,
+        rings: progressCircles.map((progress, index) => {
+          const track = tracks[index];
+          return {
+            pathLength: progress?.getAttribute('pathLength'),
+            dashOffset: Number(progress?.getAttribute('stroke-dashoffset')),
+            radius: Number(progress?.getAttribute('r')),
+            strokeWidth: Number(getComputedStyle(progress).strokeWidth.replace('px', '')),
+            trackRadius: Number(track?.getAttribute('r')),
+            trackWidth: Number(getComputedStyle(track).strokeWidth.replace('px', '')),
+            trackStroke: getComputedStyle(track).stroke,
+            trackOpacity: getComputedStyle(track).opacity,
+            progressStroke: getComputedStyle(progress).stroke,
+            lineCap: getComputedStyle(progress).strokeLinecap
+          };
+        }),
+        ringSize: ringSvg ? {
+          width: ringSvg.getBoundingClientRect().width,
+          height: ringSvg.getBoundingClientRect().height
+        } : undefined,
         text: {
           value: value.textContent,
           width: textRect.width,
@@ -67,7 +75,7 @@ async function inspectMinimalWindows(window) {
           cornerRadius: Math.hypot(textRect.width / 2, textRect.height / 2),
           fontSize: Number.parseFloat(getComputedStyle(value).fontSize)
         },
-        color: ballStyle.color,
+        color: getComputedStyle(value).color,
         capsuleStyle: {
           backgroundColor: capsuleStyle.backgroundColor,
           clipPath: capsuleStyle.clipPath,
@@ -89,6 +97,42 @@ async function inspectMinimalWindows(window) {
   })()`)
 }
 
+function assertQuotaRings(entry) {
+  const name = `${entry.theme}/${entry.state}`
+  if (entry.isApiMode) {
+    assert.equal(entry.ringSize, undefined, name)
+    assert.equal(entry.rings.length, 0, name)
+    return
+  }
+
+  const progress = entry.expectedProgress
+  const expectedOffsets = progress.length ? progress.map((value) => 100 - value) : [100]
+  assert.deepEqual(entry.ringSize, entry.ball, name)
+  assert.deepEqual(
+    entry.rings.map((ring) => ring.dashOffset),
+    expectedOffsets,
+    name
+  )
+  if (progress.length > 0) {
+    const lowest = Math.min(...progress)
+    assert.equal(entry.text.value, String(lowest), name)
+    assert.equal(entry.color, entry.rings[progress.indexOf(lowest)].progressStroke, name)
+  }
+
+  let previousEdge = 0
+  for (const ring of entry.rings) {
+    assert.ok(ring.trackStroke && ring.progressStroke, name)
+    assert.notEqual(ring.progressStroke, ring.trackStroke, name)
+    assert.equal(ring.trackOpacity, '1', name)
+    assert.equal(ring.pathLength, '100', name)
+    assert.equal(ring.trackRadius, ring.radius, name)
+    assert.equal(ring.trackWidth, ring.strokeWidth, name)
+    assert.ok(ring.radius - ring.strokeWidth / 2 > previousEdge, `${name}: adjacent rings overlap`)
+    previousEdge = ring.radius + ring.strokeWidth / 2
+  }
+  assert.ok(previousEdge <= entry.ringSize.width / 2, `${name}: outer ring clipped`)
+}
+
 async function verifyMinimalWindows() {
   await app.whenReady()
   const server = await createServer({
@@ -101,16 +145,24 @@ async function verifyMinimalWindows() {
   if (!address || typeof address === 'string')
     throw new Error('Vite preview server did not expose a port')
 
-  const window = new BrowserWindow({ show: false, width: 480, height: 600 })
+  const window = new BrowserWindow({
+    show: false,
+    useContentSize: true,
+    width: 530,
+    height: 710,
+    webPreferences: { offscreen: true, backgroundThrottling: false }
+  })
   try {
     await window.loadURL(`http://127.0.0.1:${address.port}/scripts/capsule-minimal-preview.html`)
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 350))
     // 隐藏窗口的动画时钟可能暂停，先结束入场动画再检查最终可见尺寸。
-    await window.webContents.executeJavaScript(`
+    await window.webContents.executeJavaScript(`(async () => {
+      await document.fonts.ready;
       document.querySelectorAll('.capsule__minimal').forEach((ball) => {
         ball.getAnimations().forEach((animation) => animation.finish())
-      })
-    `)
+      });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    })()`)
 
     const inspected = await inspectMinimalWindows(window)
     const screenshotPath = process.argv
@@ -124,26 +176,17 @@ async function verifyMinimalWindows() {
 
     const colors = new Set()
     for (const entry of inspected) {
-      assert.deepEqual(entry.capsule, { width: 40, height: 40 }, entry.theme)
-      assert.deepEqual(entry.ball, { width: 40, height: 40 }, entry.theme)
-      if (entry.isApiMode) {
-        assert.equal(
-          entry.ring,
-          undefined,
-          `${entry.theme}/${entry.state}: API must not draw quota ring`
-        )
-      } else {
-        assert.deepEqual(entry.ring, { width: 40, height: 40 }, `${entry.theme}/${entry.state}`)
-        assert.ok(
-          entry.ringTrack?.stroke,
-          `${entry.theme}/${entry.state}: missing theme track color`
-        )
-        assert.equal(entry.ringTrack.opacity, '1', `${entry.theme}/${entry.state}: track opacity`)
-        assert.ok(
-          entry.ringProgress?.stroke && entry.ringProgress.stroke !== entry.ringTrack.stroke,
-          `${entry.theme}/${entry.state}: track must be separate from progress color`
-        )
-      }
+      assert.deepEqual(
+        entry.capsule,
+        { width: entry.expectedSize, height: entry.expectedSize },
+        entry.theme
+      )
+      assert.deepEqual(
+        entry.ball,
+        { width: entry.expectedSize, height: entry.expectedSize },
+        entry.theme
+      )
+      assertQuotaRings(entry)
       assert.equal(entry.capsuleStyle.backgroundColor, 'rgba(0, 0, 0, 0)', entry.theme)
       assert.equal(entry.capsuleStyle.clipPath, 'none', entry.theme)
       assert.equal(entry.capsuleStyle.overflow, 'visible', entry.theme)
@@ -153,17 +196,20 @@ async function verifyMinimalWindows() {
         entry.theme
       )
       assert.match(entry.ballStyle.clipPath, /circle\(50%/, entry.theme)
-      assert.equal(entry.badge.top, '1px', entry.theme)
-      assert.equal(entry.badge.right, '1px', entry.theme)
-      assert.deepEqual(
-        { width: entry.badge.width, height: entry.badge.height },
-        { width: '6px', height: '6px' },
-        entry.theme
-      )
+      if (entry.expectedProgress.length <= 1) {
+        assert.deepEqual(
+          entry.badge,
+          { top: '1px', right: '1px', width: '6px', height: '6px' },
+          entry.theme
+        )
+      }
       assert.ok(entry.text.width > 0 && entry.text.height > 0, entry.theme)
+      const innerRing = entry.rings[0]
       assert.ok(
-        entry.text.cornerRadius <= (entry.isApiMode ? 18.5 : MAX_MINIMAL_TEXT_CORNER_RADIUS),
-        `${entry.theme}/${entry.state}: text overlaps ring`
+        entry.text.cornerRadius <= (entry.isApiMode ? 18.5 : MAX_MINIMAL_TEXT_CORNER_RADIUS) &&
+          (entry.isApiMode ||
+            entry.text.cornerRadius <= innerRing.radius - innerRing.strokeWidth / 2),
+        `${entry.theme}/${entry.state}: text overlaps inner ring`
       )
       colors.add(entry.color)
     }
@@ -173,9 +219,11 @@ async function verifyMinimalWindows() {
     const trackColors = new Map()
     for (const theme of THEMES) {
       const themeSamples = quotaSamples.filter((entry) => entry.theme === theme)
-      const themeTrackColors = new Set(themeSamples.map((entry) => entry.ringTrack.stroke))
+      const themeTrackColors = new Set(
+        themeSamples.flatMap((entry) => entry.rings.map((ring) => ring.trackStroke))
+      )
       assert.equal(themeTrackColors.size, 1, `${theme}: track color changed with quota state`)
-      trackColors.set(theme, themeSamples[0].ringTrack.stroke)
+      trackColors.set(theme, themeSamples[0].rings[0].trackStroke)
     }
     assert.equal(trackColors.size, THEMES.length)
     assert.equal(
@@ -190,11 +238,40 @@ async function verifyMinimalWindows() {
       ['12万', '1.2亿'],
       'API token formatting must match the production zh-CN formatter'
     )
+    const singleQuota = inspected.find((entry) => entry.state === 'single-25')
+    const doubleQuota = inspected.find((entry) => entry.state === 'double-72-25')
+    assert.ok(singleQuota && doubleQuota)
+    assert.equal(singleQuota.expectedSize, 40)
+    assert.equal(doubleQuota.expectedSize, 50)
+    assert.equal(singleQuota.text.value, '25')
+    assert.equal(doubleQuota.text.value, '25')
+    assert.equal(
+      singleQuota.text.fontSize,
+      doubleQuota.text.fontSize,
+      'same center value must keep its font size when a second ring is added'
+    )
+    assert.ok(doubleQuota.rings[1].radius > doubleQuota.rings[0].radius)
+    assert.ok(doubleQuota.rings[1].strokeWidth > doubleQuota.rings[0].strokeWidth)
+    assert.equal(singleQuota.rings[0].strokeWidth, doubleQuota.rings[1].strokeWidth)
+    const edgeQuota = inspected.find((entry) => entry.state === 'double-edge')
+    assert.ok(edgeQuota)
+    assert.equal(edgeQuota.text.value, '0')
+    assert.notEqual(
+      edgeQuota.rings[0].progressStroke,
+      edgeQuota.rings[1].progressStroke,
+      '100% and 0% rings must use distinct quota colors'
+    )
+    assert.equal(edgeQuota.rings[0].dashOffset, 0, '100% must draw the complete ring')
+    assert.equal(edgeQuota.rings[1].dashOffset, 100, '0% must draw no segment')
+    assert.equal(edgeQuota.rings[1].lineCap, 'butt', '0% must not render a round-end dot')
+    assert.equal(inspected.find((entry) => entry.state === 'triple')?.text.value, '10')
+    assert.equal(inspected.find((entry) => entry.state === 'triple')?.expectedSize, 60)
+    assert.equal(inspected.find((entry) => entry.state === 'four-windows')?.expectedSize, 64)
     assert.ok(
       apiSamples.every((entry) => entry.text.fontSize <= 14),
       'API minimal font must use the production compact size'
     )
-    assert.equal(inspected.length, THEMES.length * 2 + 6)
+    assert.equal(inspected.length, THEMES.length * 2 + 12)
     assert.deepEqual(new Set(inspected.map((entry) => entry.theme)), new Set(THEMES))
     const capsule = window.webContents
     const badgeColors = await capsule.executeJavaScript(`(() => {

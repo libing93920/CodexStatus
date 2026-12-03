@@ -2,12 +2,14 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WINDOW_PREFERENCES,
+  CAPSULE_MINIMAL_MAX_SIZE,
   CAPSULE_MINIMAL_TRIGGER_MS,
   CAPSULE_MINIMAL_WINDOW_SIZE,
   REFRESH_INTERVAL_OPTIONS,
   MAX_REFRESH_INTERVAL_SECONDS,
   MIN_REFRESH_INTERVAL_SECONDS,
   createEmptySnapshot,
+  getMinimalCapsuleSize,
   type AnnouncementState,
   type AppSettings,
   type BroadcastMessage,
@@ -68,12 +70,16 @@ import {
   localDayKey,
   normalizeCustomRefreshInterval
 } from './formatters'
-import { clampProgressPercent, resolveMinimalMetricColor } from './minimal-quota'
+import {
+  clampProgressPercent,
+  FIVE_HOUR_QUOTA_MINUTES,
+  WEEKLY_QUOTA_MINUTES,
+  quotaWindowMinutes,
+  resolveMinimalMetricColor
+} from './minimal-quota'
 import { useDisplayClock } from './useDisplayClock'
 
 const DEFAULT_CUSTOM_REFRESH_INTERVAL_SECONDS = 40
-const FIVE_HOUR_QUOTA_MINUTES = 5 * 60
-const WEEKLY_QUOTA_MINUTES = 7 * 24 * 60
 const CAPSULE_CLICK_DRAG_DISTANCE = 5
 const MANUAL_REFRESH_FEEDBACK_MS = 680
 const TEAM_BOARD_MOTION_CLEAR_MS = 1360
@@ -222,7 +228,7 @@ function App(): React.JSX.Element {
   const [minimalStage, setMinimalStage] = useState<CapsuleMinimalStage>('full')
   const [pointerInsideCapsule, setPointerInsideCapsule] = useState(false)
   const [minimalReveal, setMinimalReveal] = useState(false)
-  const [minimalBallSize, setMinimalBallSize] = useState<number>(CAPSULE_MINIMAL_WINDOW_SIZE.width)
+  const [minimalBaseSize, setMinimalBaseSize] = useState<number>(CAPSULE_MINIMAL_WINDOW_SIZE.width)
   const [manualRefreshActive, setManualRefreshActive] = useState(false)
   const [appVersion, setAppVersion] = useState('')
   // 在线更新状态机:idle/checking/upToDate/available/downloading/downloaded/error
@@ -498,7 +504,7 @@ function App(): React.JSX.Element {
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     minimalStageRef.current = minimalStage
   }, [minimalStage])
 
@@ -508,10 +514,10 @@ function App(): React.JSX.Element {
       .getComputedStyle(capsuleRef.current)
       .getPropertyValue('--capsule-minimal-size')
     const size = Number.parseFloat(raw)
-    if (Number.isFinite(size) && size >= 24 && size <= 64) {
-      setMinimalBallSize(Math.round(size))
+    if (Number.isFinite(size) && size >= 24 && size <= CAPSULE_MINIMAL_MAX_SIZE) {
+      setMinimalBaseSize(Math.round(size))
     }
-  }, [windowRole, settings.theme])
+  }, [ready, windowRole, settings.theme])
 
   // API Key 模式胶囊:随快照刷新(每 30s)拉取今日 token,驱动缓存命中率进度条与今日用量
   useEffect(() => {
@@ -589,11 +595,13 @@ function App(): React.JSX.Element {
   const cardWindowCount = cardWindows.length
   // 胶囊:主指标取"剩余最少的窗口"(瓶颈),两窗口任一耗尽即代表不能用;无有效数据回退短窗口
   // 下游百分比/进度条/告急色/倒计时都走这个引用,单点改动即全量跟随
-  const windowsWithRemaining = rateLimitWindows.filter((w) => Number.isFinite(w.remainingPercent))
+  const windowsWithRemaining = rateLimitWindows.filter(
+    (w): w is typeof w & { remainingPercent: number } => Number.isFinite(w.remainingPercent)
+  )
   const displayedRateLimit =
     windowsWithRemaining.length > 0
       ? windowsWithRemaining.reduce((best, w) =>
-          (w.remainingPercent ?? Infinity) < (best.remainingPercent ?? Infinity) ? w : best
+          w.remainingPercent < best.remainingPercent ? w : best
         )
       : rateLimitWindows[0]
   // Antigravity 只有明确的 5h 或 7d 窗口才使用胶囊周期标签。
@@ -890,24 +898,43 @@ function App(): React.JSX.Element {
   const minimalRemainingPercent = isApiMode
     ? undefined
     : clampProgressPercent(displayedRateLimit?.remainingPercent)
+  const minimalQuotaWindows =
+    isApiMode || !showMinimalBall
+      ? []
+      : windowsWithRemaining
+          .map((window) => ({
+            ...window,
+            windowMinutes: quotaWindowMinutes(window, snapshot.agentId)
+          }))
+          .sort(
+            (a, b) =>
+              (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity) ||
+              a.id.localeCompare(b.id)
+          )
+  const minimalDiameter = getMinimalCapsuleSize(minimalBaseSize, minimalQuotaWindows.length)
   const minimalValueText = isApiMode
     ? apiTokenText
     : minimalRemainingPercent === undefined
       ? '--'
-      : `${Math.round(minimalRemainingPercent)}%`
+      : String(Math.round(minimalRemainingPercent))
   const minimalValueColor = isApiMode
     ? undefined
     : resolveMinimalMetricColor(minimalRemainingPercent, settings.theme)
+  // 外环只占新增的空间，字号仍以主题的单环直径计算。
   const minimalValueFont = fitFontSize(
     minimalValueText,
-    Math.max(10, Math.round(minimalBallSize * 0.36)),
-    Math.max(16, minimalBallSize - 8)
+    Math.max(10, Math.round(minimalBaseSize * 0.36)),
+    Math.max(16, minimalBaseSize - 8)
   )
   const adjustedMinimalValueFont =
     settings.theme === 'memphis' && !isApiMode ? Math.min(minimalValueFont, 12) : minimalValueFont
+  const minimalQuotaDescription =
+    minimalQuotaWindows.length > 1
+      ? minimalQuotaWindows.map((w) => `${w.label} ${Math.round(w.remainingPercent)}%`).join(', ')
+      : `${minimalValueText}${minimalRemainingPercent === undefined ? '' : '%'}${capsuleWindowBadge ? `, ${capsuleWindowBadge}` : ''}`
   const capsuleAriaLabel =
     showMinimalBall && !isApiMode && capsuleAlert === 'default'
-      ? `${copy.remaining} ${minimalValueText}${capsuleWindowBadge ? `, ${capsuleWindowBadge}` : ''}`
+      ? `${copy.remaining} ${minimalQuotaDescription}`
       : capsuleAlert === 'red' || capsuleAlert === 'yellow'
         ? copy.checkUpdate
         : capsuleAlert === 'blue'
@@ -1005,11 +1032,27 @@ function App(): React.JSX.Element {
       setMinimalStage('collapsing')
       minimalStageTimerRef.current = window.setTimeout(() => {
         minimalStageTimerRef.current = undefined
-        void enterCapsuleMinimal()
+        setMinimalStage('minimal')
       }, CAPSULE_MINIMAL_COLLAPSE_MS)
     }, CAPSULE_MINIMAL_TRIGGER_MS)
     return () => window.clearTimeout(timer)
   }, [canEnterMinimal])
+
+  useLayoutEffect(() => {
+    if (minimalStage !== 'minimal') return
+    let active = true
+    void window.codexStatus
+      .setCapsuleMinimal({
+        enabled: true,
+        size: { width: minimalDiameter, height: minimalDiameter }
+      })
+      .catch(() => {
+        if (active) void exitCapsuleMinimal()
+      })
+    return () => {
+      active = false
+    }
+  }, [minimalStage, minimalDiameter])
 
   useEffect(() => {
     if (!ready || windowRole !== 'capsule') return
@@ -1037,18 +1080,6 @@ function App(): React.JSX.Element {
     if (minimalStageRef.current === 'collapsing') cancelCapsuleCollapse()
     else if (minimalStageRef.current !== 'full') startCapsuleExpand()
   }, [settings.capsuleMinimalMode])
-
-  async function enterCapsuleMinimal(): Promise<void> {
-    try {
-      await window.codexStatus.setCapsuleMinimal({
-        enabled: true,
-        size: { width: minimalBallSize, height: minimalBallSize }
-      })
-      setMinimalStage('minimal')
-    } catch {
-      setMinimalStage('full')
-    }
-  }
 
   function cancelCapsuleCollapse(): void {
     if (minimalStageTimerRef.current !== undefined) {
@@ -1560,7 +1591,11 @@ function App(): React.JSX.Element {
             ref={capsuleRef}
             aria-label={capsuleAriaLabel}
             className={capsuleClassName}
-            style={capsuleProgressStyle}
+            style={
+              showMinimalBall
+                ? { ...capsuleProgressStyle, width: minimalDiameter, height: minimalDiameter }
+                : capsuleProgressStyle
+            }
             onKeyDown={handleCapsuleKeyDown}
             onPointerCancel={handleCapsulePointerCancel}
             onPointerDown={handleCapsulePointerDown}
@@ -1578,7 +1613,8 @@ function App(): React.JSX.Element {
                 valueText={minimalValueText}
                 valueColor={minimalValueColor}
                 valueFontSize={adjustedMinimalValueFont}
-                progress={minimalRemainingPercent}
+                quotaWindows={minimalQuotaWindows}
+                size={minimalDiameter}
                 isApiMode={isApiMode}
               />
             ) : (

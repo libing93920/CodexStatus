@@ -1,4 +1,22 @@
-import type { PercentageMode, ThemeId } from '../../shared/capsule'
+import type {
+  AgentId,
+  PercentageMode,
+  RateLimitWindowSnapshot,
+  ThemeId
+} from '../../shared/capsule'
+
+export const FIVE_HOUR_QUOTA_MINUTES = 5 * 60
+export const WEEKLY_QUOTA_MINUTES = 7 * 24 * 60
+
+export function quotaWindowMinutes(
+  window: RateLimitWindowSnapshot,
+  agentId: AgentId | undefined
+): number | undefined {
+  if (window.windowMinutes !== undefined || agentId === 'antigravity') return window.windowMinutes
+  // Codex 官方窗口有时只有 primary / secondary 标识。
+  if (window.id === 'primary') return FIVE_HOUR_QUOTA_MINUTES
+  return window.id === 'secondary' ? WEEKLY_QUOTA_MINUTES : undefined
+}
 
 const LIGHT_THEME_IDS: ReadonlySet<ThemeId> = new Set([
   'poster',

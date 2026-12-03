@@ -6,10 +6,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { app, BrowserWindow } from 'electron'
 import { build } from 'esbuild'
-import { collectAntigravityUsageSnapshot } from '../src/main/services/antigravity-quota.ts'
+import {
+  collectAntigravityUsageSnapshot,
+  expireAntigravityQuotaSnapshot
+} from '../src/main/services/antigravity-quota.ts'
 import { setDiagDirectory } from '../src/main/services/diag-log.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const CAPSULE_NOW_MS = Date.parse('2027-01-15T08:00:00.000Z')
 assert.ok(process.env.PI_SCRATCH_DIR, 'Run through run-with-test-scratch.mjs')
 const directory = await mkdtemp(join(resolve(process.env.PI_SCRATCH_DIR), 'renderer-memory-'))
 app.setPath('userData', join(directory, 'user-data'))
@@ -64,7 +68,7 @@ async function waitFor(expression, attempts = 100) {
 }
 
 async function collectQuotaFixtures() {
-  const now = new Date('2027-01-15T08:00:00.000Z')
+  const now = new Date(CAPSULE_NOW_MS)
   const filePath = join(directory, 'antigravity-quota.json')
   setDiagDirectory(directory)
   const group = (label, shortRemaining, longRemaining) => ({
@@ -83,6 +87,11 @@ async function collectQuotaFixtures() {
     mixed: await collect([thirdParty, group('Gemini', 50, 40)]),
     empty: await collect([thirdParty]),
     exhausted: await collect([thirdParty, group('Gemini', 0, 40)]),
+    reversed: await collect([thirdParty, group('Gemini', 10, 40)]),
+    shortOnly: await collect([
+      thirdParty,
+      { label: 'Gemini', buckets: [{ window: '5h', remainingPercent: 25, resetsInSeconds: 3600 }] }
+    ]),
     unknownCycles: await collect([
       {
         label: 'Gemini',
@@ -111,7 +120,8 @@ async function assertQuotaRows(row, label, value) {
 }
 
 async function runAntigravityQuotaDisplays() {
-  const { mixed, empty, exhausted, unknownCycles } = await collectQuotaFixtures()
+  const { mixed, empty, exhausted, reversed, shortOnly, unknownCycles } =
+    await collectQuotaFixtures()
   const snapshot = encodeURIComponent(JSON.stringify(mixed))
 
   await createFixture(`role=panel&snapshot=${snapshot}`)
@@ -134,16 +144,77 @@ async function runAntigravityQuotaDisplays() {
   assert.equal(await evaluate(fullPercent), '40%')
   assert.equal(await evaluate("document.querySelector('.capsule__pick').textContent"), '7d')
   await waitFor(minimalPercent, 250)
-  assert.equal(await evaluate(minimalPercent), '40%')
+  assert.equal(await evaluate(minimalPercent), '40')
+  await assertMinimalQuota('40', 50, [50, 60])
 
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(reversed)})`)
+  await assertMinimalQuota('10', 50, [90, 60])
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(exhausted)})`)
-  await waitFor(`${minimalPercent} === '0%'`)
+  await assertMinimalQuota('0', 50, [100, 60])
+  const timedSnapshot = expireAntigravityQuotaSnapshot(
+    { ...mixed, antigravityFreshUntilMs: CAPSULE_NOW_MS + 3 * 60 * 60 * 1000 },
+    CAPSULE_NOW_MS + 60 * 60 * 1000
+  )
+  await evaluate(`memoryFixture.setNow(${CAPSULE_NOW_MS + 60 * 60 * 1000}); memoryFixture.tick(1)`)
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(timedSnapshot)})`)
+  await assertMinimalQuota('40', 40, [60])
+  await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(shortOnly)})`)
+  await assertMinimalQuota('25', 40, [75])
   await evaluate(`memoryFixture.emit('snapshot', ${JSON.stringify(empty)})`)
-  await waitFor(`${minimalPercent} === '--'`)
+  await assertMinimalQuota('--', 40, [100])
+  assert.equal(
+    await evaluate("document.querySelectorAll('.capsule__minimal-ring-track').length"),
+    1
+  )
   await verifyCapsuleHoverCloses(mixed, unknownCycles)
   window.destroy()
   window = undefined
+
   console.log('PASS Antigravity sidecar quotas reach the details, hover, full and minimal capsule')
+  await runCodexMinimalQuotas(empty)
+}
+
+async function runCodexMinimalQuotas(empty) {
+  const apiSnapshot = { ...empty, agentId: 'codex', authMode: 'api', rateLimits: [] }
+  await createFixture(`role=capsule&snapshot=${encodeURIComponent(JSON.stringify(apiSnapshot))}`)
+  await waitFor("document.querySelector('.capsule__minimal-value')?.textContent === '--'", 250)
+  await waitFor('memoryFixture.capsuleMinimalPayloads.at(-1)?.size?.width === 40')
+  assert.equal(await evaluate("document.querySelectorAll('.capsule__minimal-ring').length"), 0)
+  const subscription = {
+    ...apiSnapshot,
+    authMode: 'chatgpt',
+    rateLimits: [
+      { id: 'secondary', label: 'secondary', remainingPercent: 72, usedPercent: 28 },
+      { id: 'primary', label: '5h', windowMinutes: 300, remainingPercent: 18, usedPercent: 82 }
+    ]
+  }
+  await evaluate(`window.codexStatus.bootstrap().then((payload) => {
+    payload.settings.percentageMode = 'used';
+    memoryFixture.emit('preferences', payload);
+    memoryFixture.emit('snapshot', ${JSON.stringify(subscription)});
+  })`)
+  await assertMinimalQuota('18', 50, [82, 28])
+  window.destroy()
+  window = undefined
+  console.log('PASS Codex minimal mode switches from API tokens to remaining quota in period order')
+}
+
+async function assertMinimalQuota(value, size, offsets) {
+  await waitFor(
+    `document.querySelector('.capsule__minimal-value')?.textContent === ${JSON.stringify(value)}`
+  )
+  await waitFor(
+    `memoryFixture.capsuleMinimalPayloads.at(-1)?.enabled === true &&
+      memoryFixture.capsuleMinimalPayloads.at(-1)?.size?.width === ${size} &&
+      memoryFixture.capsuleMinimalPayloads.at(-1)?.size?.height === ${size}`
+  )
+  assert.deepEqual(
+    await evaluate(`Array.from(document.querySelectorAll('.capsule__minimal-ring-progress'), (ring) => ({
+      pathLength: ring.getAttribute('pathLength'),
+      offset: Number(ring.getAttribute('stroke-dashoffset'))
+    }))`),
+    offsets.map((offset) => ({ pathLength: '100', offset }))
+  )
 }
 
 async function verifyCapsuleHoverCloses(mixed, unknownCycles) {

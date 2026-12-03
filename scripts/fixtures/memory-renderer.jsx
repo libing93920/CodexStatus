@@ -19,6 +19,7 @@ const listeners = new Map()
 const pendingVisibilityQueries = []
 const deliveries = new Map()
 const capsuleHoverRequests = []
+const capsuleMinimalPayloads = []
 const counts = { visibilityQueries: 0, panelReady: 0, settingsWrites: 0, tokenUsageReads: 0 }
 let visible = false
 let now = 1_800_000_000_000
@@ -142,7 +143,9 @@ window.codexStatus = {
   markAnnouncementRead: async () => {},
   sendBroadcast: async () => ({ ok: true }),
   setCapsuleSize: async () => {},
-  setCapsuleMinimal: async () => {},
+  setCapsuleMinimal: async (payload) => {
+    capsuleMinimalPayloads.push(payload)
+  },
   setCapsuleHoverVisible: async (visible) => {
     capsuleHoverRequests.push(visible)
   },
@@ -176,6 +179,7 @@ function render() {
 window.memoryFixture = {
   counts,
   capsuleHoverRequests,
+  capsuleMinimalPayloads,
   render,
   now: () => now,
   setNow: (value) => {

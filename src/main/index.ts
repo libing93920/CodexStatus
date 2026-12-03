@@ -25,6 +25,7 @@ import {
   CAPSULE_DOCK_EDGE_GAP,
   CAPSULE_EDGE_GAP,
   CAPSULE_WINDOW_SIZE,
+  CAPSULE_MINIMAL_MAX_SIZE,
   CAPSULE_MINIMAL_WINDOW_SIZE,
   CAPSULE_UNDOCK_THRESHOLD,
   DEFAULT_SETTINGS,
@@ -1173,10 +1174,18 @@ function registerIpcHandlers(): void {
     if (payload?.enabled === true) {
       capsuleMinimalRuntime = {
         width: Math.round(
-          clamp(getFiniteNumber(payload.size?.width, CAPSULE_MINIMAL_WINDOW_SIZE.width), 24, 64)
+          clamp(
+            getFiniteNumber(payload.size?.width, CAPSULE_MINIMAL_WINDOW_SIZE.width),
+            24,
+            CAPSULE_MINIMAL_MAX_SIZE
+          )
         ),
         height: Math.round(
-          clamp(getFiniteNumber(payload.size?.height, CAPSULE_MINIMAL_WINDOW_SIZE.height), 24, 64)
+          clamp(
+            getFiniteNumber(payload.size?.height, CAPSULE_MINIMAL_WINDOW_SIZE.height),
+            24,
+            CAPSULE_MINIMAL_MAX_SIZE
+          )
         )
       }
       const size = capsuleMinimalRuntime

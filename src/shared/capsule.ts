@@ -503,6 +503,14 @@ export const CAPSULE_MINIMAL_WINDOW_SIZE = {
   height: 40
 } as const
 
+export const CAPSULE_MINIMAL_MAX_SIZE = 64
+const MINIMAL_RING_DIAMETER_STEP = 10
+
+export function getMinimalCapsuleSize(baseSize: number, ringCount: number): number {
+  const extraDiameter = Math.max(0, ringCount - 1) * MINIMAL_RING_DIAMETER_STEP
+  return Math.min(CAPSULE_MINIMAL_MAX_SIZE, baseSize + extraDiameter)
+}
+
 export const CAPSULE_MINIMAL_TRIGGER_MS = 3000
 
 export const ORB_WINDOW_SIZE = {

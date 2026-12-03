@@ -1,8 +1,16 @@
 import { useLayoutEffect, useRef, useState, type JSX } from 'react'
+import type { RateLimitWindowSnapshot, ThemeId } from '../../shared/capsule'
+import {
+  clampProgressPercent,
+  resolveMinimalMetricColor,
+  WEEKLY_QUOTA_MINUTES
+} from './minimal-quota'
 
 const MINIMAL_RING_RADIUS = 18
-const MINIMAL_RING_CIRCUMFERENCE = 2 * Math.PI * MINIMAL_RING_RADIUS
-const MINIMAL_RING_INNER_RADIUS = MINIMAL_RING_RADIUS - 1.1
+const QUOTA_STROKE_WIDTH = 2.2
+const WEEKLY_STROKE_WIDTH = 3.4
+const OUTER_RING_INSET = 2.5
+const MINIMAL_RING_INNER_RADIUS = MINIMAL_RING_RADIUS - QUOTA_STROKE_WIDTH / 2
 const MINIMAL_RING_TEXT_RADIUS = MINIMAL_RING_INNER_RADIUS - 1.1
 const MINIMAL_TEXT_PADDING = 0.9
 const MINIMAL_QUOTA_FONT_SCALE = 1.05
@@ -10,11 +18,15 @@ const MINIMAL_QUOTA_MIN_FONT_SIZE = 10.5
 const MINIMAL_QUOTA_MAX_FONT_SIZE = 14.7
 
 export interface MinimalCapsuleProps {
-  theme: string
+  theme: ThemeId
   valueText: string
   valueColor: string | undefined
   valueFontSize: number
-  progress: number | undefined
+  quotaWindows: readonly Pick<
+    RateLimitWindowSnapshot,
+    'id' | 'windowMinutes' | 'remainingPercent'
+  >[]
+  size: number
   isApiMode: boolean
 }
 
@@ -55,40 +67,55 @@ function resolveMeasuredFontSize(
   return Math.max(10, Math.floor(adjustedFontSize * 10) / 10)
 }
 
-function MinimalQuotaRing({ progress }: { progress: number | undefined }): JSX.Element {
-  const normalizedProgress = progress ?? 0
-  const dashOffset = MINIMAL_RING_CIRCUMFERENCE * (1 - normalizedProgress / 100)
-
+function MinimalQuotaRings({
+  quotaWindows,
+  size,
+  theme
+}: Pick<MinimalCapsuleProps, 'quotaWindows' | 'size' | 'theme'>): JSX.Element {
+  const windows: MinimalCapsuleProps['quotaWindows'] = quotaWindows.length
+    ? quotaWindows
+    : [{ id: 'empty' }]
+  const center = size / 2
+  const ringStep =
+    windows.length > 1
+      ? (center - OUTER_RING_INSET - MINIMAL_RING_RADIUS) / (windows.length - 1)
+      : 0
   return (
     <svg
       className="capsule__minimal-ring"
-      viewBox="0 0 40 40"
-      width="40"
-      height="40"
+      viewBox={`0 0 ${size} ${size}`}
+      width={size}
+      height={size}
       aria-hidden="true"
     >
-      <circle
-        className="capsule__minimal-ring-track"
-        cx="20"
-        cy="20"
-        r={MINIMAL_RING_RADIUS}
-        fill="none"
-        stroke="var(--capsule-minimal-track)"
-        strokeWidth="2.2"
-      />
-      <circle
-        className="capsule__minimal-ring-progress"
-        cx="20"
-        cy="20"
-        r={MINIMAL_RING_RADIUS}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.2"
-        strokeLinecap="butt"
-        strokeDasharray={MINIMAL_RING_CIRCUMFERENCE}
-        strokeDashoffset={dashOffset}
-        transform="rotate(-90 20 20)"
-      />
+      <g transform={`translate(${center} ${center}) rotate(-90)`} fill="none">
+        {windows.map((window, index) => {
+          const progress = clampProgressPercent(window.remainingPercent) ?? 0
+          const radius = MINIMAL_RING_RADIUS + index * ringStep
+          const width =
+            window.windowMinutes === WEEKLY_QUOTA_MINUTES ? WEEKLY_STROKE_WIDTH : QUOTA_STROKE_WIDTH
+          // 窗口直径有上限。环数增加时给相邻轨道留出间隙。
+          const strokeWidth = ringStep ? Math.min(width, ringStep * 0.8) : width
+          return (
+            <g key={window.id} strokeWidth={strokeWidth}>
+              <circle
+                className="capsule__minimal-ring-track"
+                r={radius}
+                stroke="var(--capsule-minimal-track)"
+              />
+              <circle
+                className="capsule__minimal-ring-progress"
+                r={radius}
+                stroke={resolveMinimalMetricColor(window.remainingPercent, theme)}
+                strokeLinecap={ringStep && progress > 0 ? 'round' : 'butt'}
+                pathLength={100}
+                strokeDasharray={100}
+                strokeDashoffset={100 - progress}
+              />
+            </g>
+          )
+        })}
+      </g>
     </svg>
   )
 }
@@ -98,7 +125,8 @@ export function MinimalCapsule({
   valueText,
   valueColor,
   valueFontSize,
-  progress,
+  quotaWindows,
+  size,
   isApiMode
 }: MinimalCapsuleProps): JSX.Element {
   const valueRef = useRef<HTMLSpanElement | null>(null)
@@ -127,7 +155,9 @@ export function MinimalCapsule({
   return (
     <div className="capsule__minimal" aria-hidden="true" style={{ color: valueColor }}>
       <span className="capsule__minimal-deco" />
-      {!isApiMode ? <MinimalQuotaRing progress={progress} /> : null}
+      {!isApiMode ? (
+        <MinimalQuotaRings quotaWindows={quotaWindows} size={size} theme={theme} />
+      ) : null}
       <span
         ref={valueRef}
         className="capsule__minimal-value"

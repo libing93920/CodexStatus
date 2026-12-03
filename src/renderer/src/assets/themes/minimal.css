@@ -93,7 +93,7 @@
   mix-blend-mode: normal;
 }
 
-/* 极简球使用无裁剪透明承载层,40px 球体负责主题背景与圆形裁剪;角标留在裁剪层外。 */
+/* 球体负责主题背景与圆形裁剪，角标留在透明承载层。 */
 [data-theme] .capsule--minimal {
   background: transparent;
   box-shadow: none;
@@ -109,7 +109,7 @@
 }
 
 [data-theme] .capsule--minimal.is-manual-refreshing::before {
-  inset: calc((100% - var(--capsule-minimal-size, 40px)) / 2);
+  inset: 0;
   border-radius: 50%;
   clip-path: circle(50% at 50% 50%);
 }

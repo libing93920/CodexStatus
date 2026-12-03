@@ -6,23 +6,21 @@ import {
   type RateLimitWindowSnapshot,
   type UsageSnapshot
 } from '../../shared/capsule'
-import { resolveMinimalMetricColor } from './minimal-quota'
+import {
+  FIVE_HOUR_QUOTA_MINUTES,
+  WEEKLY_QUOTA_MINUTES,
+  quotaWindowMinutes,
+  resolveMinimalMetricColor
+} from './minimal-quota'
 import './capsule-hover.css'
-
-const FIVE_HOUR_WINDOW_MINUTES = 300
-const WEEKLY_WINDOW_MINUTES = 10080
 
 function findHoverWindow(
   snapshot: UsageSnapshot,
-  windowMinutes: number,
-  codexWindowId: 'primary' | 'secondary'
+  windowMinutes: number
 ): RateLimitWindowSnapshot | undefined {
   if (snapshot.agentId !== 'antigravity') {
-    // Codex 官方额度可能不带窗口时长，使用原有窗口标识。
-    return snapshot.rateLimits.find((window) =>
-      window.windowMinutes === undefined
-        ? window.id === codexWindowId
-        : window.windowMinutes === windowMinutes
+    return snapshot.rateLimits.find(
+      (window) => quotaWindowMinutes(window, snapshot.agentId) === windowMinutes
     )
   }
 
@@ -72,8 +70,8 @@ export default function CapsuleHover(): React.JSX.Element | null {
     void window.codexStatus.notifyCapsuleHoverReady()
   }, [ready])
 
-  const short = findHoverWindow(snapshot, FIVE_HOUR_WINDOW_MINUTES, 'primary')
-  const long = findHoverWindow(snapshot, WEEKLY_WINDOW_MINUTES, 'secondary')
+  const short = findHoverWindow(snapshot, FIVE_HOUR_QUOTA_MINUTES)
+  const long = findHoverWindow(snapshot, WEEKLY_QUOTA_MINUTES)
   const values: Array<{ label: string; remaining: number | undefined }> = []
   if (short) values.push({ label: '5h', remaining: short.remainingPercent })
   if (long || snapshot.agentId !== 'antigravity') {
