@@ -57,10 +57,16 @@ function fixtureClock() {
 function fixture() {
   const pending = []
   const lanSnapshots = []
-  const agentPending = { codex: [], antigravity: [] }
+  const agentPending = { codex: [], codexCapsule: [], antigravity: [] }
   const rendererSnapshots = []
   const capsuleSnapshots = []
-  const counts = { collected: 0, antigravityCollected: 0, quotaCleared: 0 }
+  const counts = {
+    collected: 0,
+    codexCapsuleCollected: 0,
+    antigravityCollected: 0,
+    apiSnapshotCreated: 0,
+    quotaCleared: 0
+  }
   const watchers = new Map()
   const clock = fixtureClock()
   const authPath = '/isolated/auth.json'
@@ -78,7 +84,6 @@ function fixture() {
     capsuleCodexQuota: undefined,
     capsuleGeminiQuota: undefined,
     capsuleGeminiReadRevision: 0,
-    refreshingSidecarOnly: false,
     ANTIGRAVITY_PACKAGED_RESOURCES_PATH: undefined,
     MAX_TIMER_DELAY_MS: 2_147_483_647,
     isQuitting: false,
@@ -130,7 +135,16 @@ function fixture() {
         agentPending.antigravity.push({ resolve, reject })
       })
     },
-    createApiModeSnapshot: (agentId) => snapshot('api', { agentId }),
+    createApiModeSnapshot: (agentId) => {
+      counts.apiSnapshotCreated++
+      return snapshot('api', { agentId })
+    },
+    collectCodexCapsuleUsageSnapshot() {
+      counts.codexCapsuleCollected++
+      return new Promise((resolve, reject) => {
+        agentPending.codexCapsule.push({ resolve, reject })
+      })
+    },
     warmAllAgentUsageTotals: async () => ({}),
     getCachedTokenTotals: () => ({}),
     getCachedCostTotals: () => ({}),
@@ -157,10 +171,14 @@ function fixture() {
   })
   const functions = [
     'collectAgentSnapshot',
+    'updateCapsuleQuota',
+    'refreshMultiQuotaSource',
     'refreshCapsuleSource',
     'refreshStatus',
     'runQuotaRefresh',
     'refreshSelectedSnapshot',
+    'publishSelectedSnapshot',
+    'quotaRefreshErrorSnapshot',
     'watchCodexAuthFile',
     'syncAntigravityQuotaWatcher',
     'clearAntigravityQuotaWatcher',
@@ -247,6 +265,20 @@ test('状态刷新仅在选中 Antigravity 或入组时读取该工具用量', a
     await refreshed
   }
   assert.deepEqual(requests, [false, false, true, true])
+})
+
+test('单模式第三方 Agent 只生成 API 主快照，不触发 Codex 或 Gemini 额度采集', async () => {
+  const current = fixture()
+  current.runtime.persistedState.settings = {
+    agentId: 'claude',
+    capsuleContentMode: 'single',
+    refreshMode: 'manual'
+  }
+  await current.runtime.refreshStatus()
+  assert.equal(current.counts.apiSnapshotCreated, 1)
+  assert.equal(current.counts.collected, 0)
+  assert.equal(current.counts.codexCapsuleCollected, 0)
+  assert.equal(current.counts.antigravityCollected, 0)
 })
 
 test('手动模式入组补齐 Antigravity 用量，离组后立即释放并刷新本机榜单', async () => {
@@ -649,19 +681,19 @@ test('multi 每轮独立读取 Codex 与 Gemini，主 Agent 仍只进入主快�
     }
 
     const refreshed = runtime.refreshStatus()
-    assert.equal(current.counts.collected, 1)
+    assert.equal(current.counts.collected, agentId === 'codex' ? 1 : 0)
+    assert.equal(current.counts.codexCapsuleCollected, agentId === 'codex' ? 0 : 1)
     assert.equal(current.counts.antigravityCollected, 1)
-    current.resolveAgent(
-      'codex',
-      snapshot('chatgpt', {
-        agentId: 'codex',
-        rateLimitSource: 'official',
-        rateLimits: [
-          { id: 'primary', remainingPercent: 73 },
-          { id: 'secondary', remainingPercent: 41 }
-        ]
-      })
-    )
+    assert.equal(current.counts.apiSnapshotCreated, agentId === 'claude' ? 1 : 0)
+    const codexSnapshot = snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimitSource: 'official',
+      rateLimits: [
+        { id: 'primary', remainingPercent: 73 },
+        { id: 'secondary', remainingPercent: 41 }
+      ]
+    })
+    current.resolveAgent(agentId === 'codex' ? 'codex' : 'codexCapsule', codexSnapshot)
     await new Promise(setImmediate)
     assert.equal(current.capsuleSnapshots.at(-1).capsuleQuotas.codex.weekly, 41)
     assert.equal(current.capsuleSnapshots.at(-1).capsuleQuotas.antigravity, undefined)
@@ -714,7 +746,7 @@ test('multi 任一额度源失败时保留另一端新值', async () => {
   }
   const refreshed = current.runtime.refreshStatus()
   current.resolveAgent(
-    'codex',
+    'codexCapsule',
     snapshot('chatgpt', {
       agentId: 'codex',
       rateLimitSource: 'official',
@@ -880,4 +912,262 @@ test('主 Agent 为 Antigravity 时 Sidecar 文件事件不采集 Codex', async 
   await new Promise(setImmediate)
   assert.equal(current.counts.collected, 0)
   assert.equal(runtime.currentSnapshot.agentId, 'antigravity')
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, 51)
+
+  current.changeQuota({ mtimeMs: 3, size: 0 }, { mtimeMs: 2, size: 20 })
+  current.rejectAgent('antigravity', new Error('Sidecar unavailable'))
+  await new Promise(setImmediate)
+  assert.equal(current.counts.codexCapsuleCollected, 0)
+  assert.equal(runtime.currentSnapshot.available, false)
+  assert.equal(runtime.currentSnapshot.rateLimits.length, 0)
+  assert.match(runtime.currentSnapshot.officialIssue, /Sidecar unavailable/)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, undefined)
+  assert.equal(current.lanSnapshots.at(-1).antigravityGeminiQuota, undefined)
+})
+
+test('主 Agent 为 Antigravity 时 Sidecar 新快照越过慢 Codex 刷新并保护详情和团队额度', async () => {
+  const current = fixture()
+  const { runtime, clock } = current
+  runtime.persistedState.settings = {
+    agentId: 'antigravity',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  runtime.currentSnapshot = snapshot('antigravity', {
+    agentId: 'antigravity',
+    teamPeers: []
+  })
+  runtime.syncAntigravityQuotaWatcher()
+  const now = clock.Date.now()
+  const gemini = (remainingPercent, validForMs) =>
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: now + 180_000,
+      rateLimits: [
+        {
+          id: 'ag:Gemini:300',
+          remainingPercent,
+          resetsAt: new Date(now + validForMs).toISOString()
+        },
+        {
+          id: 'ag:Gemini:10080',
+          remainingPercent: 36,
+          resetsAt: new Date(now + 180_000).toISOString()
+        }
+      ]
+    })
+
+  let fullRefreshFinished = false
+  const fullRefresh = runtime.refreshStatus().then(() => {
+    fullRefreshFinished = true
+  })
+  assert.equal(current.counts.antigravityCollected, 1)
+  assert.equal(current.counts.collected, 0)
+  assert.equal(current.counts.codexCapsuleCollected, 1)
+  current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
+  assert.equal(current.counts.antigravityCollected, 2)
+
+  // 新读取先完成；完整刷新仍被 Codex 扫描阻塞。
+  current.resolveAgent('antigravity', gemini(88, 120_000), 1)
+  await new Promise(setImmediate)
+  assert.equal(fullRefreshFinished, false)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 88)
+  assert.equal(
+    runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota['5h'].remainingPercent,
+    88
+  )
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, 88)
+  const latestMainPush = current.rendererSnapshots.at(-1)
+  assert.equal(latestMainPush.rateLimits[0].remainingPercent, 88)
+  const mainPushCount = current.rendererSnapshots.length
+
+  // 更早读取随后返回；它不能回退胶囊、主详情或团队榜。
+  current.resolveAgent('antigravity', gemini(17, 30_000), 0)
+  await new Promise(setImmediate)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 88)
+  assert.equal(
+    runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota['5h'].remainingPercent,
+    88
+  )
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, 88)
+  assert.equal(current.rendererSnapshots.length, mainPushCount)
+
+  // 旧快照的到期点过去时，新快照仍然有效。
+  clock.advanceTo(now + 30_000)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 88)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, 88)
+  current.resolveAgent(
+    'codexCapsule',
+    snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimitSource: 'official',
+      rateLimits: [{ id: 'primary', remainingPercent: 51 }]
+    })
+  )
+  await fullRefresh
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 88)
+})
+
+test('旧 Agent 额度预热未结束时立即发布新的 0% 快照，手动重查汇总沿用新额度', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings = {
+    agentId: 'antigravity',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  const original = snapshot('antigravity', {
+    agentId: 'antigravity',
+    available: true,
+    tokenUsageUpdatedAt: 'old-token-usage',
+    rateLimits: [{ id: 'ag:Gemini:300', remainingPercent: 20 }]
+  })
+  runtime.currentSnapshot = {
+    ...original,
+    teamPeers: runtime.buildTeamPeers(original),
+    tokenUsageUpdatedAt: 'old-token-usage'
+  }
+  runtime.syncAntigravityQuotaWatcher()
+  const warmCalls = []
+  runtime.warmAllAgentUsageTotals = (options) => {
+    const deferred = Promise.withResolvers()
+    warmCalls.push({ ...deferred, options })
+    return deferred.promise
+  }
+  const codex = snapshot('chatgpt', {
+    agentId: 'codex',
+    rateLimitSource: 'official',
+    rateLimits: [{ id: 'primary', remainingPercent: 52 }]
+  })
+  const gemini = (remainingPercent) =>
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: Date.now() + 180_000,
+      rateLimits: [{ id: 'ag:Gemini:300', remainingPercent }]
+    })
+
+  const fullRefresh = runtime.refreshStatus()
+  current.resolveAgent('codexCapsule', codex)
+  current.resolveAgent('antigravity', gemini(20))
+  await new Promise(setImmediate)
+  assert.equal(warmCalls.length, 1)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 20)
+
+  // Sidecar 新值应先发布详情/本机榜，不能等旧预热或新预热完成。
+  current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
+  assert.equal(current.counts.antigravityCollected, 2)
+  current.resolveAgent('antigravity', gemini(0))
+  await new Promise(setImmediate)
+  assert.equal(warmCalls.length, 2)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 0)
+  assert.equal(
+    runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota['5h'].remainingPercent,
+    0
+  )
+  assert.equal(current.lanSnapshots.at(-1).antigravityGeminiQuota['5h'].remainingPercent, 0)
+  assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, 'old-token-usage')
+
+  const recheck = runtime.refreshStatus({ recheckAntigravity: true })
+  assert.equal(runtime.pendingRefreshOptions.recheckAntigravity, true)
+  warmCalls[0].resolve({ '1d': { antigravity: 11 } })
+  await new Promise(setImmediate)
+  assert.equal(current.counts.antigravityCollected, 3)
+  assert.equal(current.counts.codexCapsuleCollected, 2)
+  current.resolveAgent('codexCapsule', codex)
+  current.resolveAgent('antigravity', gemini(0))
+  await new Promise(setImmediate)
+  assert.equal(warmCalls.length, 3)
+
+  // 旧 Sidecar 的 warm 在重查开始后收尾，不能重新发布旧结果。
+  warmCalls[1].resolve({ '1d': { antigravity: 11 } })
+  await new Promise(setImmediate)
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 0)
+  assert.equal(runtime.currentSnapshot.tokenUsageUpdatedAt, 'old-token-usage')
+
+  const latestTotals = { '1d': { antigravity: 49 } }
+  runtime.getCachedAgentTokenTotals = () => latestTotals
+  current.clock.advanceTo(current.clock.Date.now() + 1_000)
+  warmCalls[2].resolve(latestTotals)
+  await Promise.all([fullRefresh, recheck])
+  assert.equal(runtime.currentSnapshot.rateLimits[0].remainingPercent, 0)
+  assert.equal(
+    runtime.currentSnapshot.tokenUsageUpdatedAt,
+    new Date(current.clock.Date.now()).toISOString()
+  )
+  assert.equal(runtime.currentSnapshot.teamPeers[0].tokenUsageByAgent, latestTotals)
+  assert.equal(
+    runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota['5h'].remainingPercent,
+    0
+  )
+})
+
+test('相同四个百分比不重复发送来源快照，但相同额度的新期限仍延长并按新期限过期', async () => {
+  const current = fixture()
+  const { runtime, clock } = current
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  const now = clock.Date.now()
+  const codex = snapshot('chatgpt', {
+    agentId: 'codex',
+    rateLimitSource: 'official',
+    rateLimits: [
+      { id: 'primary', remainingPercent: 71 },
+      { id: 'secondary', remainingPercent: 39 }
+    ]
+  })
+  const gemini = (fiveHourValidForMs) =>
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: now + 240_000,
+      rateLimits: [
+        {
+          id: 'ag:Gemini:300',
+          remainingPercent: 61,
+          resetsAt: new Date(now + fiveHourValidForMs).toISOString()
+        },
+        {
+          id: 'ag:Gemini:10080',
+          remainingPercent: 33,
+          resetsAt: new Date(now + 180_000).toISOString()
+        }
+      ]
+    })
+
+  const first = runtime.refreshStatus()
+  current.resolveAgent('codex', codex)
+  current.resolveAgent('antigravity', gemini(30_000))
+  await first
+  assert.deepEqual(JSON.parse(JSON.stringify(runtime.getCapsuleSnapshot().capsuleQuotas)), {
+    codex: { fiveHour: 71, weekly: 39 },
+    antigravity: { fiveHour: 61, weekly: 33 }
+  })
+  const sourcePushCount = current.capsuleSnapshots.length - current.rendererSnapshots.length
+  const firstFiveHourExpiry = runtime.capsuleGeminiQuota['5h'].validUntilMs
+  const globalPushStart = current.rendererSnapshots.length
+
+  const second = runtime.refreshStatus()
+  current.resolveAgent('codex', codex)
+  current.resolveAgent('antigravity', gemini(90_000))
+  await second
+  assert.equal(current.rendererSnapshots.length - globalPushStart, 3)
+  assert.equal(current.rendererSnapshots[globalPushStart].isRefreshing, true)
+  assert.equal(current.rendererSnapshots.at(-1).isRefreshing, false)
+  assert.equal(current.capsuleSnapshots.length - current.rendererSnapshots.length, sourcePushCount)
+  assert.ok(runtime.capsuleGeminiQuota['5h'].validUntilMs > firstFiveHourExpiry)
+
+  clock.advanceTo(firstFiveHourExpiry)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, 61)
+  clock.advanceTo(runtime.capsuleGeminiQuota['5h'].validUntilMs)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.fiveHour, undefined)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity.weekly, 33)
+  assert.equal(
+    current.capsuleSnapshots.length - current.rendererSnapshots.length,
+    sourcePushCount + 1
+  )
 })

@@ -67,7 +67,12 @@ import {
   markAnnouncementRead,
   parseAnnouncementText
 } from '../shared/announcement'
-import { collectUsageSnapshot, invalidateQuotaCaches, resolveCodexAuthPath } from './services/quota'
+import {
+  collectCodexCapsuleUsageSnapshot,
+  collectUsageSnapshot,
+  invalidateQuotaCaches,
+  resolveCodexAuthPath
+} from './services/quota'
 import {
   collectAntigravityUsageSnapshot,
   expireAntigravityQuotaSnapshot,
@@ -228,7 +233,6 @@ interface QuotaRefreshOptions {
   forceCredentialCheck?: boolean
   recheckAntigravity?: boolean
   queueIfBusy?: boolean
-  sidecarOnly?: boolean
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -251,7 +255,6 @@ let persistTimer: NodeJS.Timeout | undefined
 let settingsUpdateQueue: Promise<void> = Promise.resolve()
 let agentSelectionRevision = 0
 let refreshPromise: Promise<void> | undefined
-let refreshingSidecarOnly = false
 let pendingRefreshOptions: QuotaRefreshOptions | undefined
 let watchedCodexAuthPath: string | undefined
 let watchedAntigravityQuotaPath: string | undefined
@@ -269,6 +272,14 @@ let panelFocusUpdate = false
 let panelFocusTarget: PanelFocusTarget | undefined
 let currentAnnouncement: AnnouncementState | null = null
 let capsuleMinimalRuntime: { width: number; height: number } | null = null
+// 拖动期间尺寸测量只更新缓存，保留起拖尺寸以维持鼠标锚点。
+let capsuleDragSize:
+  | {
+      width: number
+      height: number
+      viewMode: WindowPreferences['viewMode']
+    }
+  | undefined
 const capsuleContentSizes: Record<
   AppSettings['capsuleContentMode'],
   Partial<Record<WindowPreferences['viewMode'], { width: number; height: number }>>
@@ -373,6 +384,7 @@ function createCapsuleWindow(): BrowserWindow {
   })
 
   window.on('hide', () => {
+    finishCapsuleWindowDrag()
     hideCapsuleHoverWindow()
     refreshTrayMenu()
   })
@@ -384,6 +396,9 @@ function createCapsuleWindow(): BrowserWindow {
 
     event.preventDefault()
     window.hide()
+  })
+  window.on('closed', () => {
+    capsuleDragSize = undefined
   })
 
   window.webContents.setWindowOpenHandler((details) => {
@@ -1717,6 +1732,7 @@ function openTeamFromTray(): void {
 
 function prepareToQuit(): void {
   isQuitting = true
+  capsuleDragSize = undefined
   capsuleDiagnostics?.stop()
   islandWindowDiagnostics?.stop()
   islandRendererReady = false
@@ -1782,11 +1798,11 @@ function syncAntigravityQuotaWatcher(): void {
     if (current.mtimeMs === previous.mtimeMs && current.size === previous.size) {
       return
     }
-    if (persistedState.settings.agentId === 'antigravity') {
-      void refreshStatus({ queueIfBusy: true, sidecarOnly: true })
-    } else if (persistedState.settings.capsuleContentMode === 'multi') {
-      // Sidecar 写文件时只重读本地额度，手动模式也无需发起 Codex 网络请求。
-      void refreshCapsuleSource('antigravity')
+    if (persistedState.settings.capsuleContentMode === 'multi') {
+      // 本地文件有新值时立即发布，慢速 Codex 查询不应阻塞它。
+      void refreshMultiQuotaSource('antigravity')
+    } else if (persistedState.settings.agentId === 'antigravity') {
+      void refreshStatus({ queueIfBusy: true })
     }
   })
 }
@@ -1837,12 +1853,11 @@ function expireCurrentAntigravityQuota(): void {
   if (isQuitting) return
   const now = Date.now()
   const active = getActiveGeminiQuota(capsuleGeminiQuota, now)
-  if (active !== capsuleGeminiQuota) {
-    capsuleGeminiQuota = active
-    sendCapsuleSnapshot()
-  }
+  const capsuleChanged = active !== capsuleGeminiQuota
+  capsuleGeminiQuota = active
   const expiry = getNextAntigravityQuotaExpiry(currentSnapshot)
   if (expiry === undefined || expiry > now) {
+    if (capsuleChanged) sendCapsuleSnapshot()
     syncAntigravityQuotaExpiryTimer()
     return
   }
@@ -2076,49 +2091,81 @@ function collectAgentSnapshot(agentId: AgentId): Promise<UsageSnapshot> {
   return Promise.resolve(createApiModeSnapshot(agentId))
 }
 
+function updateCapsuleQuota(source: keyof CapsuleQuotas, snapshot?: UsageSnapshot): boolean {
+  if (source === 'codex') {
+    const previous = capsuleCodexQuota
+    capsuleCodexQuota = snapshot && getCodexCapsuleQuota(snapshot)
+    return (
+      previous?.weekly !== capsuleCodexQuota?.weekly ||
+      previous?.fiveHour !== capsuleCodexQuota?.fiveHour
+    )
+  }
+  const now = Date.now()
+  const previous = capsuleGeminiQuota
+  capsuleGeminiQuota = snapshot && getAntigravityGeminiQuota(snapshot, now)
+  if (
+    previous?.['5h']?.validUntilMs !== capsuleGeminiQuota?.['5h']?.validUntilMs ||
+    previous?.['7d']?.validUntilMs !== capsuleGeminiQuota?.['7d']?.validUntilMs
+  ) {
+    syncAntigravityQuotaExpiryTimer()
+  }
+  // 旧窗口可能已在另一次广播里隐藏，此时相同百分比也需要重新显示。
+  return (
+    getActiveGeminiQuota(previous, now) !== previous ||
+    previous?.['5h']?.remainingPercent !== capsuleGeminiQuota?.['5h']?.remainingPercent ||
+    previous?.['7d']?.remainingPercent !== capsuleGeminiQuota?.['7d']?.remainingPercent
+  )
+}
+
+async function refreshMultiQuotaSource(
+  source: keyof CapsuleQuotas,
+  options?: QuotaRefreshOptions
+): Promise<void> {
+  const selected = source === persistedState.settings.agentId
+  const fileRead = source === 'antigravity' ? ++capsuleGeminiReadRevision : undefined
+  const request =
+    source === 'codex' && !selected
+      ? collectCodexCapsuleUsageSnapshot()
+      : collectAgentSnapshot(source)
+  // 文件事件会立即广播所选 Agent 的完整快照，一次广播即可更新胶囊和详情。
+  const projection = refreshCapsuleSource(
+    source,
+    request,
+    fileRead,
+    !selected || options !== undefined
+  )
+  if (selected) await Promise.all([projection, refreshSelectedSnapshot(request, options, fileRead)])
+  else await projection
+}
+
 async function refreshCapsuleSource(
-  source: 'codex' | 'antigravity',
-  selectedRequest?: Promise<UsageSnapshot>
+  source: keyof CapsuleQuotas,
+  request: Promise<UsageSnapshot>,
+  fileRead: number | undefined,
+  sendChanges: boolean
 ): Promise<void> {
   const revision = agentSelectionRevision
-  const fileRead = source === 'antigravity' ? ++capsuleGeminiReadRevision : undefined
   let snapshot: UsageSnapshot | undefined
   try {
-    snapshot = await (selectedRequest ?? collectAgentSnapshot(source))
+    snapshot = await request
   } catch (error) {
     logDiag(`capsule quota source=${source} error=${formatDiagError(error)}`)
   }
   if (
     isQuitting ||
     revision !== agentSelectionRevision ||
-    persistedState.settings.capsuleContentMode !== 'multi'
+    persistedState.settings.capsuleContentMode !== 'multi' ||
+    (fileRead !== undefined && fileRead !== capsuleGeminiReadRevision)
   )
     return
-  if (source === 'codex') {
-    capsuleCodexQuota = snapshot && getCodexCapsuleQuota(snapshot)
-  } else {
-    // 文件监听可能在常规刷新期间再次读到新快照，只接收最后一次读取。
-    if (fileRead !== capsuleGeminiReadRevision) return
-    capsuleGeminiQuota = snapshot && getAntigravityGeminiQuota(snapshot, Date.now())
-    syncAntigravityQuotaExpiryTimer()
-  }
-  sendCapsuleSnapshot()
+  if (updateCapsuleQuota(source, snapshot) && sendChanges) sendCapsuleSnapshot()
 }
 
 async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
   if (isQuitting) return
   if (refreshPromise) {
-    if (
-      options.forceCredentialCheck ||
-      options.recheckAntigravity ||
-      options.queueIfBusy ||
-      (refreshingSidecarOnly && !options.sidecarOnly)
-    ) {
-      // 合并文件事件与手动/定时请求时，完整刷新优先。
-      const sidecarOnly =
-        options.sidecarOnly === true &&
-        (!pendingRefreshOptions || pendingRefreshOptions.sidecarOnly === true)
-      pendingRefreshOptions = { ...pendingRefreshOptions, ...options, sidecarOnly }
+    if (options.forceCredentialCheck || options.recheckAntigravity || options.queueIfBusy) {
+      pendingRefreshOptions = { ...pendingRefreshOptions, ...options }
     }
     return refreshPromise
   }
@@ -2137,10 +2184,6 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
   broadcastSnapshot()
   refreshTrayMenu()
 
-  refreshingSidecarOnly =
-    options.sidecarOnly === true &&
-    persistedState.settings.capsuleContentMode === 'multi' &&
-    persistedState.settings.agentId === 'antigravity'
   refreshPromise = runQuotaRefresh(options)
   return refreshPromise
 }
@@ -2148,15 +2191,15 @@ async function refreshStatus(options: QuotaRefreshOptions = {}): Promise<void> {
 async function runQuotaRefresh(options: QuotaRefreshOptions): Promise<void> {
   const { agentId, capsuleContentMode } = persistedState.settings
   perfStart('refresh:collect')
-  const selectedRequest = collectAgentSnapshot(agentId)
-  const updates = [refreshSelectedSnapshot(selectedRequest, options)]
+  const updates: Promise<void>[] = []
   if (capsuleContentMode === 'multi') {
-    // 当前工具与胶囊共用同一请求，各组按各自的完成时间更新。
-    if (!refreshingSidecarOnly)
-      updates.push(refreshCapsuleSource('codex', agentId === 'codex' ? selectedRequest : undefined))
     updates.push(
-      refreshCapsuleSource('antigravity', agentId === 'antigravity' ? selectedRequest : undefined)
+      refreshMultiQuotaSource('codex', options),
+      refreshMultiQuotaSource('antigravity', options)
     )
+  }
+  if (capsuleContentMode !== 'multi' || (agentId !== 'codex' && agentId !== 'antigravity')) {
+    updates.push(refreshSelectedSnapshot(collectAgentSnapshot(agentId), options))
   }
   try {
     await Promise.all(updates)
@@ -2165,9 +2208,7 @@ async function runQuotaRefresh(options: QuotaRefreshOptions): Promise<void> {
     syncCapsuleWindowBounds()
     broadcastSnapshot()
     refreshTrayMenu()
-    // 频繁的 Sidecar 文件写入不能推迟 Codex 的下一次自动查询。
-    if (!refreshingSidecarOnly) syncRefreshTimer()
-    refreshingSidecarOnly = false
+    syncRefreshTimer()
     refreshPromise = undefined
     const pending = pendingRefreshOptions
     pendingRefreshOptions = undefined
@@ -2177,52 +2218,89 @@ async function runQuotaRefresh(options: QuotaRefreshOptions): Promise<void> {
 
 async function refreshSelectedSnapshot(
   selectedRequest: Promise<UsageSnapshot>,
-  options: QuotaRefreshOptions
+  options?: QuotaRefreshOptions,
+  fileRead?: number
 ): Promise<void> {
-  const { agentId, capsuleContentMode } = persistedState.settings
+  const { agentId } = persistedState.settings
   const selectionRevision = agentSelectionRevision
   const isCurrentAgent = (): boolean =>
-    agentSelectionRevision === selectionRevision && agentId === persistedState.settings.agentId
+    !isQuitting &&
+    agentSelectionRevision === selectionRevision &&
+    agentId === persistedState.settings.agentId
+  const isLatestRead = (): boolean =>
+    fileRead === undefined || fileRead === capsuleGeminiReadRevision
+  let collected: UsageSnapshot | undefined
   try {
-    const collected = await selectedRequest
-    perfEnd('refresh:collect')
-    // 工具切换后只接收当前工具的采集结果。
-    if (!isCurrentAgent()) {
-      return
+    collected = await selectedRequest
+    if (options) perfEnd('refresh:collect')
+    if (!isCurrentAgent() || (!isLatestRead() && !options?.recheckAntigravity)) return
+    const previousTotals = getCachedAgentTokenTotals()
+    // 文件事件先更新主详情和团队额度，Token 汇总可稍后完成。
+    if (options) {
+      perfStart('refresh:warm')
+    } else {
+      publishSelectedSnapshot(collected, currentSnapshot.tokenUsageUpdatedAt)
+      refreshTrayMenu()
     }
-    // 预热 Token 和花费汇总，供本机排行榜与局域网同步读取。
-    perfStart('refresh:warm')
     const usageTotals = await warmAllAgentUsageTotals({
       includeAntigravity: shouldWarmAntigravityUsage(persistedState.settings),
-      recheckAntigravity: options.recheckAntigravity
+      recheckAntigravity: options?.recheckAntigravity
     })
-    perfEnd('refresh:warm')
-    if (!isCurrentAgent()) {
-      return
-    }
-    setCurrentSnapshot({
-      ...collected,
-      isRefreshing: capsuleContentMode === 'multi',
-      // 团队设置变化能作废用量采集，但同一工具的额度本次仍有效。
-      tokenUsageUpdatedAt: usageTotals
-        ? new Date().toISOString()
-        : currentSnapshot.tokenUsageUpdatedAt,
-      teamPeers: buildTeamPeers(collected)
-    })
-    if (capsuleContentMode === 'multi') broadcastSnapshot()
-    // 本机数据变化,广播给已连 peer
-    lanService.broadcastSnapshot()
-  } catch (error) {
-    perfEnd('refresh:collect')
-    perfEnd('refresh:warm')
+    if (options) perfEnd('refresh:warm')
     if (!isCurrentAgent()) return
-    const message = error instanceof Error ? error.message : String(error)
-    setCurrentSnapshot({
-      ...currentSnapshot,
-      isRefreshing: false,
-      issues: Array.from(new Set([message, ...currentSnapshot.issues])).slice(0, 6)
-    })
+    if (!isLatestRead() && !(options?.recheckAntigravity && usageTotals)) return
+    const usageUpdatedAt = usageTotals
+      ? new Date().toISOString()
+      : currentSnapshot.tokenUsageUpdatedAt
+    if (
+      !options &&
+      (!usageTotals ||
+        (previousTotals === usageTotals && usageUpdatedAt === currentSnapshot.tokenUsageUpdatedAt))
+    )
+      return
+    // 手动重查的 Token 汇总可应用到较新的 Sidecar 快照，额度始终以最后一次读取为准。
+    publishSelectedSnapshot(isLatestRead() ? collected : currentSnapshot, usageUpdatedAt)
+  } catch (error) {
+    if (options) {
+      perfEnd('refresh:collect')
+      perfEnd('refresh:warm')
+    }
+    if (!isCurrentAgent() || !isLatestRead()) return
+    const failed = quotaRefreshErrorSnapshot(error, fileRead !== undefined && !collected)
+    if (fileRead !== undefined) publishSelectedSnapshot(failed, currentSnapshot.tokenUsageUpdatedAt)
+    else setCurrentSnapshot(failed)
+    if (!options) refreshTrayMenu()
   }
+}
+
+function quotaRefreshErrorSnapshot(error: unknown, sidecarReadFailed: boolean): UsageSnapshot {
+  const message = error instanceof Error ? error.message : String(error)
+  const failed: UsageSnapshot = {
+    ...currentSnapshot,
+    isRefreshing: false,
+    issues: Array.from(new Set([message, ...currentSnapshot.issues])).slice(0, 6)
+  }
+  if (!sidecarReadFailed) return failed
+  return {
+    ...failed,
+    available: false,
+    rateLimits: [],
+    rateLimitSource: 'none',
+    antigravityFreshUntilMs: undefined,
+    officialIssue: message
+  }
+}
+
+function publishSelectedSnapshot(collected: UsageSnapshot, tokenUsageUpdatedAt?: string): void {
+  const multi = persistedState.settings.capsuleContentMode === 'multi'
+  setCurrentSnapshot({
+    ...collected,
+    isRefreshing: multi && refreshPromise !== undefined,
+    tokenUsageUpdatedAt,
+    teamPeers: buildTeamPeers(collected)
+  })
+  if (multi) broadcastSnapshot()
+  lanService.broadcastSnapshot()
 }
 
 function canRefreshStatus(): boolean {
@@ -2232,7 +2310,8 @@ function canRefreshStatus(): boolean {
 }
 
 function syncCapsuleWindowBounds(): void {
-  if (mainWindow && !mainWindow.isDestroyed() && !capsuleMinimalRuntime) {
+  // 新尺寸在松手结算时统一应用，避免同步刷新把贴边 Orb 拉回屏幕边缘。
+  if (mainWindow && !mainWindow.isDestroyed() && !capsuleMinimalRuntime && !capsuleDragSize) {
     mainWindow.setBounds(resolveCapsuleBounds(persistedState.window))
   }
 }
@@ -2697,20 +2776,28 @@ function consumeFocusTarget(): PanelFocusTarget | undefined {
 }
 
 function moveCapsuleWindow(payload: CapsuleDragMovePayload): WindowPreferences {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     return persistedState.window
   }
 
+  if (!capsuleDragSize) {
+    const bounds = mainWindow.getBounds()
+    capsuleDragSize = {
+      width: bounds.width,
+      height: bounds.height,
+      viewMode: persistedState.window.viewMode
+    }
+  }
   const nextPreferences = resolveDraggedCapsuleWindow(payload)
   applyCapsuleWindowPreferences(nextPreferences, true)
   return persistedState.window
 }
 
 function finishCapsuleWindowDrag(): WindowPreferences {
-  if (!mainWindow) {
-    return persistedState.window
-  }
-
+  // 隐藏窗口和指针取消都可能结束同一次拖动，只结算一次贴边位置。
+  if (!capsuleDragSize) return persistedState.window
+  capsuleDragSize = undefined
+  if (!mainWindow || mainWindow.isDestroyed()) return persistedState.window
   applyCapsuleWindowPreferences(resolveSettledCapsuleWindow(persistedState.window))
   broadcastPreferences()
   return persistedState.window
@@ -2925,6 +3012,9 @@ function resolveCapsuleWindowSize(viewMode: 'capsule' | 'orb'): {
   width: number
   height: number
 } {
+  // 拖动坐标和边界夹取都必须按实际窗口尺寸计算；finish 后清除此快照再用最新缓存。
+  if (capsuleDragSize?.viewMode === viewMode)
+    return { width: capsuleDragSize.width, height: capsuleDragSize.height }
   const mode = persistedState.settings.capsuleContentMode
   const contentSize = capsuleContentSizes[mode][viewMode]
   if (contentSize && (mode === 'multi' || currentSnapshot.authMode === 'api')) return contentSize

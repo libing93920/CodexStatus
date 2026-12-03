@@ -42,25 +42,10 @@ const setSizeRegistration = functionNode(mainFile, 'registerIpcHandlers').body.s
 assert.ok(setSizeRegistration, 'missing setCapsuleSize IPC handler')
 
 const resolverNode = functionNode(mainFile, 'resolveCapsuleWindowSize')
-const cacheDeclaration = resolverNode.body.statements.find(
-  (statement) =>
-    ts.isVariableStatement(statement) &&
-    statement.declarationList.declarations.some(
-      (declaration) => ts.isIdentifier(declaration.name) && declaration.name.text === 'contentSize'
-    )
-)
-const apiGuard = resolverNode.body.statements.find(
-  (statement) =>
-    ts.isIfStatement(statement) &&
-    statement.expression.getText(mainFile).includes("currentSnapshot.authMode === 'api'")
-)
-assert.ok(cacheDeclaration && apiGuard, 'missing API size cache resolver branch')
-const legacyResolver = `function resolveCapsuleWindowSize(viewMode) {
-  ${resolverNode.body.statements
-    .filter((statement) => statement !== cacheDeclaration && statement !== apiGuard)
-    .map((statement) => statement.getText(mainFile))
-    .join('\n')}
-}`
+// 历史版本按方向使用固定尺寸，不读取当前测量值或拖动状态。
+const fixedSizeFallback = resolverNode.body.statements.find(ts.isReturnStatement)
+assert.ok(fixedSizeFallback, 'missing fixed-size capsule fallback')
+const legacyResolver = `function resolveCapsuleWindowSize(viewMode) { ${fixedSizeFallback.getText(mainFile)} }`
 const capsuleFunctions = [
   'clamp',
   'getFiniteNumber',
@@ -76,6 +61,7 @@ const capsuleFunctions = [
   'syncCapsuleWindowBounds'
 ]
 const capsuleConstants = [
+  variableStatement(mainFile, 'capsuleDragSize'),
   variableStatement(mainFile, 'capsuleContentSizes'),
   variableStatement(mainFile, 'SINGLE_CAPSULE_WINDOW_WIDTH'),
   variableStatement(mainFile, 'SINGLE_ORB_WINDOW_HEIGHT'),
@@ -322,6 +308,78 @@ function verifyDockSizing(fixed, windowSpy, measured) {
   }
 }
 
+function verifyResizeDuringOrbDrag(fixed, windowSpy) {
+  const { context } = fixed
+  const originalMode = context.persistedState.settings.capsuleContentMode
+  const originalWindow = { ...context.persistedState.window }
+  const originalAuthMode = context.currentSnapshot.authMode
+  context.persistedState.settings.capsuleContentMode = 'multi'
+  vm.runInContext(
+    'capsuleContentSizes.multi.orb = { width: 72, height: 110 }; capsuleContentSizes.multi.capsule = { width: 200, height: 50 }',
+    context
+  )
+  context.persistedState.window = { x: 0, y: 400, viewMode: 'orb', dockEdge: 'left' }
+  windowSpy.mainWindow.setBounds({ x: 0, y: 400, width: 72, height: 110 })
+
+  context.moveCapsuleWindow({ screenX: 408, screenY: 420, offsetX: 8, offsetY: 20 })
+  assert.equal(windowSpy.mainWindow.getBounds().x, 400)
+  const moveCount = windowSpy.calls.bounds.length
+  vm.runInContext('capsuleContentSizes.multi.orb.height = 128', context)
+  context.syncCapsuleWindowBounds()
+  assert.equal(windowSpy.calls.bounds.length, moveCount, 'resize waits until drag settles')
+  assert.deepEqual(windowSpy.mainWindow.getBounds(), { x: 400, y: 400, width: 72, height: 110 })
+
+  context.moveCapsuleWindow({ screenX: 428, screenY: 432, offsetX: 8, offsetY: 20 })
+  assert.deepEqual(windowSpy.mainWindow.getBounds(), { x: 420, y: 412, width: 72, height: 110 })
+  const settled = context.finishCapsuleWindowDrag()
+  assert.equal(vm.runInContext('capsuleDragSize', context), undefined)
+  assert.equal(settled.viewMode, 'capsule', 'release beyond the edge threshold undocks')
+  assert.deepEqual(
+    {
+      x: windowSpy.mainWindow.getBounds().x,
+      y: windowSpy.mainWindow.getBounds().y,
+      width: windowSpy.mainWindow.getBounds().width,
+      height: windowSpy.mainWindow.getBounds().height
+    },
+    { x: 356, y: 451, width: 200, height: 50 },
+    'release uses the latest pointer location and resized orb geometry'
+  )
+
+  vm.runInContext('capsuleContentSizes.multi.orb.height = 110', context)
+  context.persistedState.window = { x: 0, y: 890, viewMode: 'orb', dockEdge: 'left' }
+  windowSpy.mainWindow.setBounds({ x: 0, y: 890, width: 72, height: 110 })
+  context.moveCapsuleWindow({ screenX: 8, screenY: 910, offsetX: 8, offsetY: 20 })
+  vm.runInContext('capsuleContentSizes.multi.orb.height = 128', context)
+  context.moveCapsuleWindow({ screenX: 8, screenY: 930, offsetX: 8, offsetY: 20 })
+  assert.deepEqual(windowSpy.mainWindow.getBounds(), { x: 0, y: 890, width: 72, height: 110 })
+  const keptDock = context.finishCapsuleWindowDrag()
+  assert.equal(keptDock.viewMode, 'orb')
+  assert.equal(keptDock.dockEdge, 'left')
+  assert.deepEqual(windowSpy.mainWindow.getBounds(), { x: 0, y: 872, width: 72, height: 128 })
+
+  vm.runInContext('capsuleContentSizes.multi.orb.height = 110', context)
+  context.persistedState.window = { x: 0, y: 400, viewMode: 'orb', dockEdge: 'left' }
+  windowSpy.mainWindow.setBounds({ x: 0, y: 400, width: 72, height: 110 })
+  context.moveCapsuleWindow({ screenX: 51, screenY: 420, offsetX: 8, offsetY: 20 })
+  assert.equal(windowSpy.mainWindow.getBounds().x, 43)
+  vm.runInContext('capsuleContentSizes.multi.orb.height = 128', context)
+  const hiddenFinish = context.finishCapsuleWindowDrag()
+  assert.equal(hiddenFinish.viewMode, 'capsule', 'x=43 is just beyond the 42px undock threshold')
+  const settledBounds = windowSpy.mainWindow.getBounds()
+  assert.equal(settledBounds.x, 0)
+  const afterLostPointerCapture = context.finishCapsuleWindowDrag()
+  assert.equal(afterLostPointerCapture.viewMode, 'capsule')
+  assert.deepEqual(windowSpy.mainWindow.getBounds(), settledBounds)
+
+  context.persistedState.settings.capsuleContentMode = originalMode
+  context.persistedState.window = originalWindow
+  context.currentSnapshot.authMode = originalAuthMode
+  vm.runInContext(
+    'delete capsuleContentSizes.multi.orb; delete capsuleContentSizes.multi.capsule',
+    context
+  )
+}
+
 async function verifyCachesAndOAuth(fixed, windowSpy, measured) {
   fixed.context.persistedState.window.viewMode = 'orb'
   await fixed.setSize(capsuleSizeEvent(windowSpy), {
@@ -437,6 +495,7 @@ async function verifyCockpitAnimations() {
     await verifyMeasuredDragAndSync(fixed, windowSpy, { measured, startBounds, progressRect })
     await verifyCachesAndOAuth(fixed, windowSpy, measured)
     verifyDockSizing(fixed, windowSpy, measured)
+    verifyResizeDuringOrbDrag(fixed, windowSpy)
     await verifySizeHandler(fixed, windowSpy)
     await verifyStaleMeasurementsAreRejected(fixed, windowSpy)
     console.log(

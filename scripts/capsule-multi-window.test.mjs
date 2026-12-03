@@ -218,6 +218,7 @@ async function verifyPersistPhase(api, window, screen) {
 
   const left = await verifyDock(api, window, screen, 'left')
   await verifyVerticalFiveHourOnly(api, window)
+  await verifyResizeDuringOrbDrag(api, window, screen)
   await moveCapsuleToCenter(api, screen)
   await waitForMeasuredCapsule(window, false)
   const right = await verifyDock(api, window, screen, 'right')
@@ -234,6 +235,59 @@ async function verifyPersistPhase(api, window, screen) {
     left: `${left.bounds.width}x${left.bounds.height}`,
     right: `${right.bounds.width}x${right.bounds.height}`
   }
+}
+
+async function verifyResizeDuringOrbDrag(api, window, screen) {
+  const area = screen.getPrimaryDisplay().workArea
+  const preferences = await api.bootstrap()
+  assert.equal(preferences.window.viewMode, 'orb')
+  assert.equal(preferences.window.dockEdge, 'left')
+  const before = window.getBounds()
+
+  await api.moveCapsuleWindow({
+    screenX: area.x + 408,
+    screenY: before.y + 20,
+    offsetX: 8,
+    offsetY: 20
+  })
+  await waitUntil(() => window.getBounds().x >= area.x + 390)
+  const duringDrag = window.getBounds()
+  const refreshedHeight = duringDrag.height + 18
+  await api.setCapsuleSize({
+    width: duringDrag.width,
+    height: refreshedHeight,
+    viewMode: 'orb',
+    contentMode: 'multi'
+  })
+  assert.deepEqual(window.getBounds(), duringDrag, 'measured resize must wait for drag completion')
+
+  await api.moveCapsuleWindow({
+    screenX: area.x + 428,
+    screenY: before.y + 32,
+    offsetX: 8,
+    offsetY: 20
+  })
+  await waitUntil(() => window.getBounds().x >= area.x + 410)
+  assert.equal(window.getBounds().height, duringDrag.height)
+  window.hide()
+  await waitUntil(async () => (await api.bootstrap()).window.viewMode === 'capsule')
+  window.show()
+
+  const settled = await waitForMeasuredCapsule(window, false)
+  const afterHideFinish = window.getBounds()
+  await api.finishCapsuleWindowDrag()
+  assert.deepEqual(
+    window.getBounds(),
+    afterHideFinish,
+    'pointer cancel after hide must be idempotent'
+  )
+  const finalPreferences = await api.bootstrap()
+  assert.equal(finalPreferences.window.viewMode, 'capsule')
+  assert.equal(finalPreferences.window.dockEdge, undefined)
+  assert.ok(
+    settled.bounds.x > area.x + 100,
+    'final pointer location should undock away from the left edge'
+  )
 }
 
 async function verifyVerticalFiveHourOnly(api, window) {

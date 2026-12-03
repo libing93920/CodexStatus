@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { AuthMode, RateLimitSource, RateLimitWindowSnapshot, UsageSnapshot } from '../../shared/capsule'
+import type { RateLimitSource, RateLimitWindowSnapshot, UsageSnapshot } from '../../shared/capsule'
 
 interface RawRateLimit {
   windowMinutes?: number
@@ -44,6 +44,7 @@ const RESET_CREDIT_REFRESH_BEFORE_EXPIRY_SECONDS = 60
 const RESET_CREDIT_EMPTY_RETRY_MS = 24 * 60 * 60 * 1000
 const RESET_CREDIT_ERROR_RETRY_MS = 30 * 60 * 1000
 const FILE_SCAN_LIMIT = 80
+const RATE_LIMIT_SNAPSHOT_CACHE_LIMIT = FILE_SCAN_LIMIT * 2
 
 interface ResetCreditCacheEntry {
   value: UsageSnapshot['resetCredit']
@@ -55,46 +56,104 @@ let resetCreditCache: ResetCreditCacheEntry | undefined
 
 export function invalidateQuotaCaches(): void {
   resetCreditCache = undefined
+  rateLimitSnapshotCache.clear()
+  rateLimitSnapshotCacheRevision += 1
 }
 
+interface LocalQuotaData {
+  rateLimits: UsageSnapshot['rateLimits']
+  filesScanned: number
+  sessionsPath?: string
+}
+
+type CodexQuotaData = Pick<
+  UsageSnapshot,
+  'rateLimits' | 'rateLimitSource' | 'officialIssue' | 'resetCredit'
+>
+
 export async function collectUsageSnapshot(): Promise<UsageSnapshot> {
-  const checkedPaths = resolveSessionPaths()
-  const missingPaths: string[] = []
+  const local = await collectLocalQuotaData()
+  const credentials = await readOfficialCodexCredentials()
+  return createCodexUsageSnapshot(local, credentials, true)
+}
+
+export async function collectCodexCapsuleUsageSnapshot(): Promise<UsageSnapshot> {
+  const credentials = await readOfficialCodexCredentials()
+  const local = credentials.mode === 'api' ? undefined : await collectLocalQuotaData()
+  return createCodexUsageSnapshot(local, credentials, false)
+}
+
+async function collectLocalQuotaData(): Promise<LocalQuotaData> {
+  const cacheRevision = ++rateLimitSnapshotCacheRevision
+  let sessionsPath: string | undefined
   const files: JsonlFileEntry[] = []
 
-  for (const candidate of checkedPaths) {
-    if (!(await pathExists(candidate))) {
-      missingPaths.push(candidate)
-      continue
-    }
-
+  for (const candidate of resolveSessionPaths()) {
+    if (!(await pathExists(candidate))) continue
+    sessionsPath ??= candidate
     files.push(...(await collectJsonlFiles(candidate, FILE_SCAN_LIMIT * 3)))
   }
 
   files.sort((left, right) => right.mtimeMs - left.mtimeMs)
   const limitedFiles = files.slice(0, FILE_SCAN_LIMIT)
+  pruneRateLimitSnapshotCache(limitedFiles, cacheRevision)
   let latestLocalSnapshot: RateLimitSnapshot | undefined
 
   for (const entry of limitedFiles) {
-    const snapshot = await readCachedRateLimitSnapshot(entry)
+    const snapshot = await readCachedRateLimitSnapshot(entry, cacheRevision)
     if (snapshot && (!latestLocalSnapshot || snapshot.timestamp > latestLocalSnapshot.timestamp)) {
       latestLocalSnapshot = snapshot
     }
   }
 
-  const localRateLimits = toRateLimits(latestLocalSnapshot)
+  return {
+    rateLimits: toRateLimits(latestLocalSnapshot),
+    filesScanned: limitedFiles.length,
+    sessionsPath
+  }
+}
+
+async function createCodexUsageSnapshot(
+  local: LocalQuotaData | undefined,
+  credentials: CredentialLookup,
+  includeResetCredits: boolean
+): Promise<UsageSnapshot> {
+  const quota = await resolveCodexQuotaData(
+    local?.rateLimits ?? [],
+    credentials,
+    includeResetCredits
+  )
+  return {
+    agentId: 'codex',
+    available: hasRateLimits(quota.rateLimits),
+    isRefreshing: false,
+    canRefresh: credentials.canRefresh,
+    authMode: credentials.mode,
+    generatedAt: new Date().toISOString(),
+    rateLimits: quota.rateLimits,
+    rateLimitSource: quota.rateLimitSource,
+    sourceHost: resolveSourceHost(quota.rateLimitSource),
+    officialIssue: quota.officialIssue,
+    resetCredit: quota.resetCredit,
+    issues: buildCodexQuotaIssues(local, quota.rateLimitSource, quota.officialIssue),
+    filesScanned: local?.filesScanned ?? 0,
+    sessionsPath: local?.sessionsPath
+  }
+}
+
+async function resolveCodexQuotaData(
+  localRateLimits: UsageSnapshot['rateLimits'],
+  credentials: CredentialLookup,
+  includeResetCredits: boolean
+): Promise<CodexQuotaData> {
   let rateLimits = localRateLimits
   let rateLimitSource: RateLimitSource = hasRateLimits(localRateLimits) ? 'local' : 'none'
   let officialIssue: string | undefined
   let resetCredit: UsageSnapshot['resetCredit']
-
-  const credentialLookup = await readOfficialCodexCredentials()
-  let authMode: AuthMode = 'none'
-  if (credentialLookup.mode === 'chatgpt') {
-    authMode = 'chatgpt'
+  if (credentials.mode === 'chatgpt') {
     const headers = buildOfficialHeaders({
-      accessToken: credentialLookup.accessToken,
-      accountId: credentialLookup.accountId
+      accessToken: credentials.accessToken,
+      accountId: credentials.accountId
     })
     const lookup = await fetchOfficialRateLimits(headers, localRateLimits)
     if (lookup.rateLimits !== undefined) {
@@ -103,44 +162,36 @@ export async function collectUsageSnapshot(): Promise<UsageSnapshot> {
     } else {
       officialIssue = lookup.issue
     }
-    resetCredit = await getResetCreditWithCache(headers)
-  } else if (credentialLookup.mode === 'api') {
+    if (includeResetCredits) resetCredit = await getResetCreditWithCache(headers)
+  } else if (credentials.mode === 'api') {
     // 历史 JSONL 可能来自订阅登录，不能带入当前 API 模式。
-    authMode = 'api'
     rateLimits = []
     rateLimitSource = 'none'
-    invalidateQuotaCaches()
+    resetCreditCache = undefined
   } else {
-    officialIssue = credentialLookup.issue ?? '未找到 Codex 凭据'
+    officialIssue = credentials.issue ?? '未找到 Codex 凭据'
   }
 
+  return { rateLimits, rateLimitSource, officialIssue, resetCredit }
+}
+
+function buildCodexQuotaIssues(
+  local: LocalQuotaData | undefined,
+  rateLimitSource: RateLimitSource,
+  officialIssue: string | undefined
+): string[] {
   const issues: string[] = []
   if (rateLimitSource !== 'official' && officialIssue) {
     issues.push(`官方额度不可用：${officialIssue}`)
   }
-  if (rateLimitSource === 'none' && missingPaths.length === checkedPaths.length) {
+  if (local && rateLimitSource === 'none' && !local.sessionsPath) {
     issues.push('未找到 Codex sessions 目录')
   }
-  if (rateLimitSource === 'local' && limitedFiles.length === 0) {
+  if (rateLimitSource === 'local' && local?.filesScanned === 0) {
     issues.push('本地 sessions 中没有可解析的额度窗口')
   }
 
-  return {
-    agentId: 'codex',
-    available: hasRateLimits(rateLimits),
-    isRefreshing: false,
-    canRefresh: credentialLookup?.canRefresh ?? true,
-    authMode,
-    generatedAt: new Date().toISOString(),
-    rateLimits,
-    rateLimitSource,
-    sourceHost: resolveSourceHost(rateLimitSource),
-    officialIssue,
-    resetCredit,
-    issues: Array.from(new Set(issues)).slice(0, 6),
-    filesScanned: limitedFiles.length,
-    sessionsPath: checkedPaths.find((candidate) => !missingPaths.includes(candidate))
-  }
+  return Array.from(new Set(issues)).slice(0, 6)
 }
 
 async function fetchOfficialRateLimits(
@@ -639,24 +690,62 @@ interface RateLimitSnapshotCacheEntry {
 }
 
 const rateLimitSnapshotCache = new Map<string, RateLimitSnapshotCacheEntry>()
+let rateLimitSnapshotCacheRevision = 0
 // 4MB 是读取预算,不是单行长度上限；超长行可能需要一次尾读后再全读。
 const TAIL_READ_BYTES = 4 * 1024 * 1024
 
-async function readCachedRateLimitSnapshot(entry: JsonlFileEntry): Promise<
-  RateLimitSnapshot | undefined
-> {
+function pruneRateLimitSnapshotCache(files: JsonlFileEntry[], revision: number): void {
+  if (revision !== rateLimitSnapshotCacheRevision) return
+  const activePaths = new Set(files.map((entry) => entry.filePath))
+  for (const filePath of rateLimitSnapshotCache.keys()) {
+    if (!activePaths.has(filePath)) rateLimitSnapshotCache.delete(filePath)
+  }
+}
+
+function cacheRateLimitSnapshot(
+  filePath: string,
+  entry: RateLimitSnapshotCacheEntry,
+  revision: number
+): void {
+  if (revision !== rateLimitSnapshotCacheRevision) return
+  rateLimitSnapshotCache.delete(filePath)
+  rateLimitSnapshotCache.set(filePath, entry)
+  while (rateLimitSnapshotCache.size > RATE_LIMIT_SNAPSHOT_CACHE_LIMIT) {
+    const oldestPath = rateLimitSnapshotCache.keys().next().value
+    if (oldestPath === undefined) return
+    rateLimitSnapshotCache.delete(oldestPath)
+  }
+}
+
+async function readCachedRateLimitSnapshot(
+  entry: JsonlFileEntry,
+  revision: number
+): Promise<RateLimitSnapshot | undefined> {
   const cached = rateLimitSnapshotCache.get(entry.filePath)
   if (cached && cached.mtimeMs === entry.mtimeMs && cached.size === entry.size) {
+    rateLimitSnapshotCache.delete(entry.filePath)
+    rateLimitSnapshotCache.set(entry.filePath, cached)
     return cached.snapshot
   }
   // 未命中/指纹变化:读文件(内部会回填缓存);旧调用方无 size 时 mtime 相同也放行读
-  rateLimitSnapshotCache.delete(entry.filePath)
-  return readLatestRateLimitSnapshot(entry.filePath)
+  if (revision === rateLimitSnapshotCacheRevision) {
+    rateLimitSnapshotCache.delete(entry.filePath)
+  }
+  return readRateLimitSnapshot(entry.filePath, revision)
 }
 
-export async function readLatestRateLimitSnapshot(
+export function readLatestRateLimitSnapshot(
   filePath: string
 ): Promise<RateLimitSnapshot | undefined> {
+  // 直接读取也可能与旧读取交错，旧结果只返回给原调用方。
+  return readRateLimitSnapshot(filePath, ++rateLimitSnapshotCacheRevision)
+}
+
+async function readRateLimitSnapshot(
+  filePath: string,
+  cacheRevision: number
+): Promise<RateLimitSnapshot | undefined> {
+  const cachedAtStart = rateLimitSnapshotCache.get(filePath)
   try {
     const stat = await fs.stat(filePath)
     const content =
@@ -668,13 +757,20 @@ export async function readLatestRateLimitSnapshot(
     if (!snapshot && stat.size > TAIL_READ_BYTES) {
       snapshot = extractLatestRateLimitSnapshot(await fs.readFile(filePath, 'utf8'))
     }
-    rateLimitSnapshotCache.set(filePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      snapshot
-    })
+    cacheRateLimitSnapshot(
+      filePath,
+      { mtimeMs: stat.mtimeMs, size: stat.size, snapshot },
+      cacheRevision
+    )
     return snapshot
-  } catch {
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code === 'ENOENT' &&
+      cacheRevision === rateLimitSnapshotCacheRevision &&
+      rateLimitSnapshotCache.get(filePath) === cachedAtStart
+    ) {
+      rateLimitSnapshotCache.delete(filePath)
+    }
     return undefined
   }
 }

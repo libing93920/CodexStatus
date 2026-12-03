@@ -8,6 +8,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import {
+  collectCodexCapsuleUsageSnapshot,
   collectUsageSnapshot,
   invalidateQuotaCaches,
   readOfficialCodexCredentials
@@ -31,9 +32,12 @@ async function fixture(context) {
     invalidateUsageCache()
   })
   const requests = []
-  const server = { used: 20, credits: 2 }
+  const server = { used: 20, credits: 2, failUsage: false }
   context.mock.method(globalThis, 'fetch', async (url) => {
     requests.push(url)
+    if (server.failUsage && !url.endsWith('reset-credits')) {
+      return new Response('', { status: 503 })
+    }
     const body = url.endsWith('reset-credits')
       ? {
           credits: [{ expires_at: new Date(Date.now() + 7_200_000).toISOString() }],
@@ -122,6 +126,78 @@ test('缺失凭据时丢弃历史订阅额度，token 统计仍可读取', async
   assert.deepEqual(snapshot.issues, [])
   assert.equal(current.requests.length, 0)
   assert.equal((await getTokenUsage('codex', '1d')).totals.total, 120)
+})
+
+test('API 模式的副来源读取凭据后立即返回，不枚举或读取 session 文件', async (context) => {
+  const current = await fixture(context)
+  const sessionPath = path.join(current.directory, 'sessions', 'session.jsonl')
+  await writeSession(current.directory)
+  const readdir = fs.readdir.bind(fs)
+  const stat = fs.stat.bind(fs)
+  const readFile = fs.readFile.bind(fs)
+  let sessionEnumerations = 0
+  let sessionStats = 0
+  let sessionReads = 0
+  context.mock.method(fs, 'readdir', (root, ...args) => {
+    if (root === path.dirname(sessionPath)) sessionEnumerations++
+    return readdir(root, ...args)
+  })
+  context.mock.method(fs, 'stat', (filePath, ...args) => {
+    if (filePath === sessionPath) sessionStats++
+    return stat(filePath, ...args)
+  })
+  context.mock.method(fs, 'readFile', (filePath, ...args) => {
+    if (filePath === sessionPath) sessionReads++
+    return readFile(filePath, ...args)
+  })
+
+  for (const auth of [undefined, { OPENAI_API_KEY: 'synthetic-api-key' }]) {
+    if (auth === undefined) await fs.unlink(current.authPath).catch(() => undefined)
+    else await current.writeAuth(auth)
+    const snapshot = await collectCodexCapsuleUsageSnapshot()
+    assert.equal(snapshot.authMode, 'api')
+    assert.equal(snapshot.available, false)
+    assert.deepEqual(snapshot.rateLimits, [])
+    assert.deepEqual(snapshot.issues, [])
+  }
+
+  assert.equal(sessionEnumerations, 0)
+  assert.equal(sessionStats, 0)
+  assert.equal(sessionReads, 0)
+})
+
+test('副来源保留 ChatGPT 与 none 的本地额度回退，且不拉取重置卡', async (context) => {
+  const current = await fixture(context)
+  await writeSession(current.directory)
+  await current.writeAuth(chatgptCredentials())
+
+  const subscribed = await collectCodexCapsuleUsageSnapshot()
+  assert.equal(subscribed.authMode, 'chatgpt')
+  assert.equal(subscribed.rateLimitSource, 'official')
+  assert.equal(subscribed.resetCredit, undefined)
+  assert.deepEqual(current.requests, ['https://chatgpt.com/backend-api/wham/usage'])
+
+  current.requests.length = 0
+  await current.writeAuth({ auth_mode: 'unrecognized' })
+  const local = await collectCodexCapsuleUsageSnapshot()
+  assert.equal(local.authMode, 'none')
+  assert.equal(local.rateLimitSource, 'local')
+  assert.equal(local.rateLimits[0].usedPercent, 5)
+  assert.equal(current.requests.length, 0)
+})
+
+test('副来源官方 HTTP 失败仍回退到本地订阅窗口', async (context) => {
+  const current = await fixture(context)
+  await writeSession(current.directory)
+  await current.writeAuth(chatgptCredentials())
+  current.server.failUsage = true
+
+  const snapshot = await collectCodexCapsuleUsageSnapshot()
+  assert.equal(snapshot.authMode, 'chatgpt')
+  assert.equal(snapshot.rateLimitSource, 'local')
+  assert.equal(snapshot.rateLimits[0].usedPercent, 5)
+  assert.match(snapshot.officialIssue, /HTTP 503/)
+  assert.deepEqual(current.requests, ['https://chatgpt.com/backend-api/wham/usage'])
 })
 
 test('Auth、缺失文件 API、Auth 切换后重新读取额度和重置卡', async (context) => {

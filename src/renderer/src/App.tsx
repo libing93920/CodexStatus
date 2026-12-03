@@ -1352,12 +1352,11 @@ function App(): React.JSX.Element {
       return
     }
 
+    capsulePointerRef.current = null
+    setCapsulePointerActive(false)
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
-
-    capsulePointerRef.current = null
-    setCapsulePointerActive(false)
 
     if (pointerState.hasDragged) {
       try {
@@ -1637,6 +1636,7 @@ function App(): React.JSX.Element {
                 : capsuleProgressStyle
             }
             onKeyDown={handleCapsuleKeyDown}
+            onLostPointerCapture={handleCapsulePointerCancel}
             onPointerCancel={handleCapsulePointerCancel}
             onPointerDown={handleCapsulePointerDown}
             onPointerEnter={handleCapsulePointerEnter}
