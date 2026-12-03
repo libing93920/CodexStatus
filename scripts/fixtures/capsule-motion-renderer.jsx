@@ -5,7 +5,7 @@ import './memory-renderer.jsx'
 const recordRequest = window.codexStatus.setCapsuleMinimal
 window.codexStatus.setCapsuleMinimal = async (payload) => {
   await recordRequest(payload)
-  await window.motionWindow.resize(payload)
+  return window.motionWindow.resize(payload)
 }
 
 const opacity = (node) => Number(getComputedStyle(node).opacity)
@@ -14,12 +14,23 @@ function readFrame(originalBall) {
   if (!ball) return { full: true }
   const rect = ball.getBoundingClientRect()
   const native = window.motionWindow.bounds()
+  const region = native.region
   const value = ball.querySelector('.capsule__minimal-value')
   const layers = [...ball.querySelectorAll('svg')]
   const progress = [...ball.querySelectorAll('circle[stroke-dashoffset]')]
   return {
     width: rect.width,
+    positioned: ball.closest('.capsule')?.hasAttribute('data-drawing-anchor'),
+    regionOverflow:
+      region &&
+      Math.max(
+        region.x - rect.left,
+        region.y - rect.top,
+        rect.right - region.x - region.width,
+        rect.bottom - region.y - region.height
+      ),
     nativeWidth: native.width,
+    nativeBounds: [native.x, native.y, native.width, native.height],
     center: [native.x + rect.x + rect.width / 2, native.y + rect.y + rect.height / 2],
     overflow: Math.max(-rect.left, -rect.top, rect.right - innerWidth, rect.bottom - innerHeight),
     nativeDelta: Math.max(

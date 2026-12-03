@@ -4,7 +4,7 @@ import {
   type IslandPresentation,
   type IslandPreferences,
   type IslandSnapshot
-} from './island'
+} from './island.ts'
 import type { IslandDiagBatch } from './island-diagnostics'
 import type { IslandLayout, IslandLayoutUpdate, IslandPointerUpdate } from './island-layout'
 import type { IslandViewportRequest } from './island-viewport'
@@ -12,7 +12,7 @@ import type { NetworkEgressResult } from './network-egress'
 import {
   DEFAULT_WINDOW_KEEPER_START_TIME,
   normalizeWindowKeeperStartTime
-} from './window-keeper-time'
+} from './window-keeper-time.ts'
 import {
   DEFAULT_IDLE_THRESHOLD_MINUTES,
   type ActivityBoard,
@@ -390,6 +390,13 @@ export interface CapsuleMinimalPayload {
   anchorSize?: number
 }
 
+/** 固定绘图窗内的局部圆心和边长，单位为 DIP。 */
+export interface CapsuleMinimalDrawingAnchor {
+  x: number
+  y: number
+  size: number
+}
+
 export type RendererCommandPayload =
   | { type: 'reveal-panel' }
   | {
@@ -452,7 +459,7 @@ export interface CodexStatusApi {
   getSpendUsage: (window: UsageWindow) => Promise<SpendUsage>
   /** 上报展开态的自然尺寸，供主进程调整窗口和计算贴边位置。 */
   setCapsuleSize: (size: CapsuleContentSize) => Promise<void>
-  setCapsuleMinimal: (payload: CapsuleMinimalPayload) => Promise<void>
+  setCapsuleMinimal: (payload: CapsuleMinimalPayload) => Promise<CapsuleMinimalDrawingAnchor | void>
   /** 下载已检测到的新版本安装包 */
   downloadUpdate: () => Promise<void>
   /** 退出并运行安装程序,覆盖升级 */

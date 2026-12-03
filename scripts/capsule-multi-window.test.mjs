@@ -248,16 +248,23 @@ async function verifyMinimalWindowAnchor(api, window, screen) {
   const full = window.getBounds()
   const centerX = full.x + Math.max(full.width, 50) / 2
   const centerY = full.y + Math.max(full.height, 50) / 2
+  let drawingBounds
   for (const size of [40, 50, 40]) {
-    await api.setCapsuleMinimal({
+    const anchor = await api.setCapsuleMinimal({
       enabled: true,
       size: { width: size, height: size },
       anchorSize: 50
     })
-    await waitForBounds(window, { width: size, height: size })
+    const nativeSize = process.platform === 'win32' ? 64 : size
+    await waitForBounds(window, { width: nativeSize, height: nativeSize })
     const bounds = window.getContentBounds()
-    assert.ok(Math.abs(bounds.x + bounds.width / 2 - centerX) <= 1)
-    assert.ok(Math.abs(bounds.y + bounds.height / 2 - centerY) <= 1)
+    if (process.platform === 'win32') {
+      assert.equal(anchor.size, nativeSize)
+      drawingBounds ??= bounds
+      assert.deepEqual(bounds, drawingBounds)
+    }
+    assert.ok(Math.abs(bounds.x + (anchor?.x ?? bounds.width / 2) - centerX) <= 1)
+    assert.ok(Math.abs(bounds.y + (anchor?.y ?? bounds.height / 2) - centerY) <= 1)
     const { window: saved } = await api.bootstrap()
     assert.deepEqual(
       [saved.x, saved.y],

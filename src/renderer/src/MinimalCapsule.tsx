@@ -242,7 +242,7 @@ function RingLayers(props: RingProps & { isApiMode: boolean }): JSX.Element {
 
 type ValueProps = Pick<
   MinimalCapsuleProps,
-  'theme' | 'valueText' | 'valueFontSize' | 'valueColor' | 'isApiMode'
+  'theme' | 'valueText' | 'valueFontSize' | 'valueColor' | 'isApiMode' | 'sourceKey'
 > & { compact: boolean }
 
 function MinimalValue({
@@ -251,6 +251,7 @@ function MinimalValue({
   valueFontSize,
   valueColor,
   isApiMode,
+  sourceKey,
   compact
 }: ValueProps): JSX.Element {
   const valueRef = useRef<HTMLSpanElement | null>(null)
@@ -278,19 +279,28 @@ function MinimalValue({
 
   const placeholder = valueText === '--'
   const [lastNumber, setLastNumber] = useState({
+    sourceKey,
     text: placeholder ? '' : valueText,
     color: valueColor,
     size: measuredFontSize,
     compact
   })
   if (
-    !placeholder &&
-    (lastNumber.text !== valueText ||
-      lastNumber.color !== valueColor ||
-      lastNumber.size !== measuredFontSize ||
-      lastNumber.compact !== compact)
+    sourceKey !== lastNumber.sourceKey ||
+    (!placeholder &&
+      (lastNumber.text !== valueText ||
+        lastNumber.color !== valueColor ||
+        lastNumber.size !== measuredFontSize ||
+        lastNumber.compact !== compact))
   ) {
-    setLastNumber({ text: valueText, color: valueColor, size: measuredFontSize, compact })
+    // 立即清除上一来源的数据，同时让常驻的占位文字继续自己的透明度过渡。
+    setLastNumber({
+      sourceKey,
+      text: placeholder ? '' : valueText,
+      color: valueColor,
+      size: measuredFontSize,
+      compact
+    })
   }
 
   const shown = 'capsule__minimal-text capsule__minimal-value'
@@ -331,7 +341,7 @@ export function MinimalCapsule(props: MinimalCapsuleProps): JSX.Element {
     <div className="capsule__minimal" aria-hidden="true">
       <span className="capsule__minimal-deco" />
       <RingLayers {...props} />
-      <MinimalValue key={props.sourceKey} {...props} compact={compact} />
+      <MinimalValue {...props} compact={compact} />
     </div>
   )
 }

@@ -7,6 +7,7 @@ import type {
   BootstrapPayload,
   BroadcastSendResult,
   CapsuleDragMovePayload,
+  CapsuleMinimalDrawingAnchor,
   CapsuleMinimalPayload,
   CodexStatusApi,
   PanelView,
@@ -123,7 +124,10 @@ const api: CodexStatusApi = {
     ipcRenderer.invoke(CHANNELS.spendUsage, window) as Promise<SpendUsage>,
   setCapsuleSize: (size) => ipcRenderer.invoke(CHANNELS.setCapsuleSize, size) as Promise<void>,
   setCapsuleMinimal: (payload: CapsuleMinimalPayload) =>
-    ipcRenderer.invoke(CHANNELS.setCapsuleMinimal, payload) as Promise<void>,
+    ipcRenderer.invoke(
+      CHANNELS.setCapsuleMinimal,
+      payload
+    ) as Promise<CapsuleMinimalDrawingAnchor | void>,
   sendBroadcast: (text: string) =>
     ipcRenderer.invoke(CHANNELS.sendBroadcast, text) as Promise<BroadcastSendResult>,
   markAnnouncementRead: (id: string) =>

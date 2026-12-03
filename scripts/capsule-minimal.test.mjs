@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
+import { applyCapsuleMinimalWindow } from '../src/main/windows/capsule-minimal-bounds.ts'
 import {
   DEFAULT_CAPSULE_CONTENT_MODE,
   getCodexCapsuleQuota,
@@ -18,6 +19,36 @@ import {
 } from '../src/renderer/src/compact-tokens.ts'
 
 const { clampProgressPercent, resolveMetricColor, resolveMinimalMetricColor } = minimalQuota
+
+test('贴边极简球切换只调整命中区域，原生绘图窗只定位一次', () => {
+  const area = { x: -800, y: 0, width: 800, height: 600 }
+  const moves = []
+  const shapes = []
+  const win = {
+    setBounds: (bounds) => moves.push(bounds),
+    setShape: ([region]) => shapes.push(region)
+  }
+  let session = { centerX: -780, centerY: 20, anchorSize: 50 }
+  for (const size of [40, 50, 50, 60, 64, 40]) {
+    const applied = applyCapsuleMinimalWindow(win, { ...session, width: size, height: size }, area)
+    session = applied.session
+    assert.deepEqual(applied.anchor, { x: 25, y: 25, size: 64 })
+  }
+  assert.deepEqual(moves, [{ x: -800, y: 0, width: 64, height: 64 }])
+  assert.deepEqual(
+    shapes.map(({ x, y, width, height }) => [x, y, width, height]),
+    [
+      [5, 5, 40, 40],
+      [0, 0, 50, 50],
+      [0, 0, 60, 60],
+      [0, 0, 64, 64],
+      [5, 5, 40, 40]
+    ]
+  )
+  const moved = applyCapsuleMinimalWindow(win, session, { ...area, x: 0 }, true)
+  assert.deepEqual(moved.anchor, { x: 25, y: 25, size: 64 })
+  assert.deepEqual(moves.at(-1), { x: 0, y: 0, width: 64, height: 64 })
+})
 
 test('极简额度环限制剩余百分比边界', () => {
   assert.equal(clampProgressPercent(undefined), undefined)

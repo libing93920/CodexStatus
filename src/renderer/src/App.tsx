@@ -15,6 +15,7 @@ import {
   type AnnouncementState,
   type AppSettings,
   type BroadcastMessage,
+  type CapsuleMinimalDrawingAnchor,
   type LocaleCode,
   type PanelFocusTarget,
   type PanelView,
@@ -237,6 +238,7 @@ function App(): React.JSX.Element {
   const [teamBoardMotionActive, setTeamBoardMotionActive] = useState(false)
   const [capsulePointerActive, setCapsulePointerActive] = useState(false)
   const [minimalStage, setMinimalStage] = useState<CapsuleMinimalStage>('full')
+  const [minimalAnchor, setMinimalAnchor] = useState<CapsuleMinimalDrawingAnchor>()
   const [pointerInsideCapsule, setPointerInsideCapsule] = useState(false)
   const [minimalReveal, setMinimalReveal] = useState(false)
   const [minimalBaseSize, setMinimalBaseSize] = useState<number>(CAPSULE_MINIMAL_WINDOW_SIZE.width)
@@ -1140,6 +1142,7 @@ function App(): React.JSX.Element {
     } catch {
       // IPC 失败时仍恢复渲染态,避免胶囊卡在过渡状态
     }
+    setMinimalAnchor(undefined)
     setMinimalStage('full')
     setMinimalReveal(true)
     if (minimalRevealTimerRef.current !== undefined) {
@@ -1628,7 +1631,17 @@ function App(): React.JSX.Element {
                 : undefined
             }
             className={capsuleClassName}
-            style={capsuleProgressStyle}
+            data-drawing-anchor={showMinimalBall && minimalAnchor ? true : undefined}
+            style={
+              showMinimalBall && minimalAnchor
+                ? ({
+                    ...capsuleProgressStyle,
+                    '--capsule-anchor-x': `${minimalAnchor.x}px`,
+                    '--capsule-anchor-y': `${minimalAnchor.y}px`,
+                    '--capsule-drawing-size': `${minimalAnchor.size}px`
+                  } as CSSProperties)
+                : capsuleProgressStyle
+            }
             onKeyDown={handleCapsuleKeyDown}
             onLostPointerCapture={handleCapsulePointerCancel}
             onPointerCancel={handleCapsulePointerCancel}
@@ -1643,6 +1656,7 @@ function App(): React.JSX.Element {
             <span className="capsule__deco" aria-hidden="true" />
             {showMinimalBall ? (
               <MinimalCapsuleViewport
+                onAnchor={setMinimalAnchor}
                 sourceKey={capsuleAgentId}
                 anchorSize={getMinimalCapsuleSize(minimalBaseSize, 2)}
                 leaving={minimalStage === 'expanding'}

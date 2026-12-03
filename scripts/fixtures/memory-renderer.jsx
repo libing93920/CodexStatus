@@ -1,3 +1,4 @@
+import { Fragment, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import App from '../../src/renderer/src/App'
@@ -12,7 +13,12 @@ import { formatAbsoluteDate, formatCountdownShort } from '../../src/renderer/src
 import { useDisplayClock } from '../../src/renderer/src/useDisplayClock'
 
 const params = new URLSearchParams(location.search)
+const RootMode = params.has('strict') ? StrictMode : Fragment
 const role = params.get('role') ?? 'panel'
+const fixtureWindowPreferences =
+  params.get('dock') === 'right'
+    ? { ...DEFAULT_WINDOW_PREFERENCES, viewMode: 'orb', dockEdge: 'right' }
+    : DEFAULT_WINDOW_PREFERENCES
 const collectedSnapshot = JSON.parse(params.get('snapshot') ?? 'null')
 let fixtureSettings = {
   ...DEFAULT_SETTINGS,
@@ -101,7 +107,7 @@ window.codexStatus = {
   bootstrap: async () => ({
     settings: { ...fixtureSettings },
     teamAdminAllowed: false,
-    window: { ...DEFAULT_WINDOW_PREFERENCES },
+    window: { ...fixtureWindowPreferences },
     snapshot: makeSnapshot(),
     role,
     panelView: 'details',
@@ -139,7 +145,7 @@ window.codexStatus = {
     return {
       settings: { ...fixtureSettings },
       teamAdminAllowed: false,
-      window: DEFAULT_WINDOW_PREFERENCES
+      window: fixtureWindowPreferences
     }
   },
   closePanel: async () => {},
@@ -180,10 +186,10 @@ function ClockProbe() {
 
 function render() {
   root.render(
-    <>
+    <RootMode>
       {role === 'hover' ? <CapsuleHover /> : <App />}
       {params.get('probe') === 'true' ? <ClockProbe /> : null}
-    </>
+    </RootMode>
   )
 }
 
