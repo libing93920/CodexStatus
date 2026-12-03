@@ -18,6 +18,7 @@ import {
   type ActivityBoard,
   type WorkCalendarStatus
 } from './activity.ts'
+import { DEFAULT_CAPSULE_CONTENT_MODE, normalizeCapsuleContentMode } from './capsule-quota.ts'
 
 export type PercentageMode = 'remaining' | 'used'
 export type RefreshMode = 'auto' | 'manual'
@@ -25,6 +26,7 @@ export type LocaleCode = 'zh-CN' | 'en-US'
 export type RateLimitSource = 'official' | 'local' | 'none'
 export type AuthMode = 'chatgpt' | 'api' | 'antigravity' | 'none'
 export type AgentId = 'codex' | 'claude' | 'opencode' | 'antigravity'
+export type CapsuleContentMode = 'single' | 'multi'
 export type PanelView = 'details' | 'settings' | 'team'
 
 export type RendererWindowRole = 'capsule' | 'panel' | 'island' | 'hover'
@@ -78,6 +80,11 @@ export interface RateLimitWindowSnapshot {
   observedAt?: string
 }
 
+/** 胶囊可展示的订阅额度剩余百分比。 */
+export type CapsuleQuotas = Partial<
+  Record<'codex' | 'antigravity', { weekly?: number; fiveHour?: number }>
+>
+
 export interface UsageSnapshot {
   /** 快照归属的 Agent 工具;缺省视为 codex(兼容旧快照与单测) */
   agentId?: AgentId
@@ -92,6 +99,8 @@ export interface UsageSnapshot {
   generatedAt?: string
   /** 本地 Token 汇总更新时间，独立于额度数据的采集时间。 */
   tokenUsageUpdatedAt?: string
+  /** 仅多 Agent 胶囊接收此字段，详情和团队使用当前工具的额度。 */
+  capsuleQuotas?: CapsuleQuotas
   rateLimits: RateLimitWindowSnapshot[]
   rateLimitSource: RateLimitSource
   sourceHost: string
@@ -281,7 +290,8 @@ export interface AppSettings {
   refreshIntervalSeconds: number
   percentageMode: PercentageMode
   locale: LocaleCode
-  /** 当前监控的 Agent 工具(Codex/Claude/OpenCode),决定扫描数据源 */
+  capsuleContentMode: CapsuleContentMode
+  /** 详情、团队和极简球使用的当前工具。 */
   agentId: AgentId
   launchAtLogin: boolean
   /** 团队昵称(空时 UI 显示"我");仅作展示,不涉及凭据 */
@@ -310,6 +320,14 @@ export interface WindowPreferences {
   viewMode: CapsuleViewMode
   dockEdge?: DockEdge
 }
+
+export type CapsuleContentSize = {
+  width: number
+  height: number
+} & (
+  | { viewMode: CapsuleViewMode; contentMode: CapsuleContentMode }
+  | { viewMode?: undefined; contentMode?: undefined }
+)
 
 export interface PanelPreferences {
   x?: number
@@ -427,8 +445,8 @@ export interface CodexStatusApi {
   getTokenUsageRange: (startMs: number, endMs: number) => Promise<TokenUsageOverview>
   /** 获取 1/7/30 天真实账单花费(仅 API Key 模式;不可用返回 available:false) */
   getSpendUsage: (window: UsageWindow) => Promise<SpendUsage>
-  /** 胶囊窗口按内容自适应尺寸(渲染层量内容后调用;主进程 setSize) */
-  setCapsuleSize: (size: { width: number; height: number }) => Promise<void>
+  /** 上报展开态的自然尺寸，供主进程调整窗口和计算贴边位置。 */
+  setCapsuleSize: (size: CapsuleContentSize) => Promise<void>
   setCapsuleMinimal: (payload: CapsuleMinimalPayload) => Promise<void>
   /** 下载已检测到的新版本安装包 */
   downloadUpdate: () => Promise<void>
@@ -533,6 +551,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   refreshIntervalSeconds: DEFAULT_REFRESH_INTERVAL_SECONDS,
   percentageMode: 'remaining',
   locale: 'zh-CN',
+  capsuleContentMode: DEFAULT_CAPSULE_CONTENT_MODE,
   agentId: 'codex',
   launchAtLogin: false,
   activityEnabled: true,
@@ -591,6 +610,7 @@ export function normalizeSettings(input: Partial<AppSettings> | undefined): AppS
       ? input.percentageMode
       : DEFAULT_SETTINGS.percentageMode,
     locale: isLocaleCode(input?.locale) ? input.locale : DEFAULT_SETTINGS.locale,
+    capsuleContentMode: normalizeCapsuleContentMode(input?.capsuleContentMode),
     agentId: isAgentId(input?.agentId) ? input.agentId : DEFAULT_SETTINGS.agentId,
     launchAtLogin:
       typeof input?.launchAtLogin === 'boolean'

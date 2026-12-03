@@ -130,7 +130,7 @@ test('关闭预热中的 Panel 会取消迟到的 ready', () => {
 })
 
 test('快捷方式重新启动时隐藏面板仅揭幕，已显示面板仅聚焦', () => {
-  const listener = mainSource.match(/app\.on\('second-instance', \(\) => \{[\s\S]*?\n  \}\)/)?.[0]
+  const listener = mainSource.match(/app\.on\('second-instance', \(\) => \{[\s\S]*?\n {2}\}\)/)?.[0]
   assert.ok(listener, 'missing second-instance listener')
   const start = mainSource.indexOf('function openPanelWindow(')
   assert.notEqual(start, -1, 'missing function openPanelWindow')
@@ -480,7 +480,7 @@ test('灵动岛设置不受额度监控工具切换影响', () => {
 
 test('Window Keeper 只在 Codex ChatGPT 且存在 5h 窗口时显示', async () => {
   const quotaSource = await readFile(
-    new URL('../src/renderer/src/minimal-quota.ts', import.meta.url),
+    new URL('../src/shared/capsule-quota.ts', import.meta.url),
     'utf8'
   )
   assert.match(

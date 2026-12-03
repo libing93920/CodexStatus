@@ -247,6 +247,172 @@ async function runCapsuleTicks() {
   console.log('PASS capsule 1000 ticks create no date Intl instances')
 }
 
+async function runCapsuleMinimalInteraction() {
+  await createFixture('role=capsule&contentMode=multi')
+  await waitFor("document.querySelectorAll('.capsule__quota-group').length === 2")
+  await evaluate(`window.codexStatus.bootstrap().then(({ snapshot }) =>
+    memoryFixture.emit('snapshot', {
+      ...snapshot, capsuleQuotas: { codex: { fiveHour: 90 }, antigravity: { weekly: 12 } }
+    }))`)
+  await waitFor(
+    "document.querySelector('.capsule--minimal') && memoryFixture.capsuleMinimalPayloads.at(-1)?.enabled === true",
+    220
+  )
+
+  assert.equal(
+    await evaluate("document.querySelector('.capsule__minimal-value')?.textContent"),
+    '90',
+    'three-second collapse keeps the current quota value'
+  )
+  await evaluate(`document.querySelector('.capsule').dispatchEvent(
+    new PointerEvent('pointerover', { bubbles: true, pointerId: 7, pointerType: 'mouse' })
+  )`)
+  await waitFor(
+    "memoryFixture.capsuleMinimalPayloads.at(-1)?.enabled === false && document.querySelectorAll('.capsule__quota-group').length === 2",
+    100
+  )
+  assert.deepEqual(
+    await evaluate(
+      "Array.from(document.querySelectorAll('.capsule__quota-group'), (group) => group.textContent.trim())"
+    ),
+    ['5h 90%', '12%']
+  )
+
+  window.destroy()
+  window = undefined
+  console.log(
+    'PASS multi-agent capsule collapses to the current agent and restores both groups on pointer entry'
+  )
+}
+
+async function runMultiQuotaCapsule() {
+  const { mixed } = await collectQuotaFixtures()
+  const snapshot = {
+    ...mixed,
+    agentId: 'codex',
+    authMode: 'chatgpt',
+    rateLimitSource: 'official',
+    canRefresh: false,
+    capsuleQuotas: {
+      codex: { weekly: 76 },
+      antigravity: { weekly: 91, fiveHour: 42 }
+    }
+  }
+  await createFixture(
+    `role=capsule&contentMode=multi&snapshot=${encodeURIComponent(JSON.stringify(snapshot))}`
+  )
+  await waitFor("document.querySelectorAll('.capsule__quota-group').length === 2")
+  await waitFor("memoryFixture.capsuleSizeRequests.at(-1)?.contentMode === 'multi'")
+  const groupText = `Array.from(document.querySelectorAll('.capsule__quota-group'), (group) =>
+    group.textContent.replace(/\\s+/g, ''))`
+  const groupLabels = `Array.from(document.querySelectorAll('.capsule__quota-group'), (group) =>
+    group.getAttribute('aria-label'))`
+  assert.deepEqual(await evaluate(groupText), ['76%', '91%42%'])
+  assert.deepEqual(await evaluate(groupLabels), [
+    'Codex, weekly 76%, 5h —',
+    'Antigravity, weekly 91%, 5h 42%'
+  ])
+  assert.equal(
+    await evaluate("document.querySelectorAll('.capsule__quota-groups.is-vertical').length"),
+    0,
+    'quota groups use horizontal layout in capsule mode'
+  )
+
+  await evaluate(
+    `memoryFixture.emit('snapshot', ${JSON.stringify({
+      ...snapshot,
+      capsuleQuotas: { codex: { fiveHour: 42 }, antigravity: { weekly: 0 } }
+    })})`
+  )
+  await waitFor(
+    "Array.from(document.querySelectorAll('.capsule__quota-group'))[0]?.textContent.replace(/\\s+/g, '') === '5h42%'"
+  )
+  assert.deepEqual(await evaluate(groupText), ['5h42%', '0%'])
+  assert.deepEqual(await evaluate(groupLabels), [
+    'Codex, weekly —, 5h 42%',
+    'Antigravity, weekly 0%, 5h —'
+  ])
+
+  await evaluate(`window.codexStatus.updateSettings({
+    percentageMode: 'used', agentId: 'antigravity'
+  }).then((payload) => memoryFixture.emit('preferences', payload))`)
+  await waitFor(
+    "Array.from(document.querySelectorAll('.capsule__quota-group'))[0]?.textContent.replace(/\\s+/g, '') === '5h58%'"
+  )
+  assert.deepEqual(await evaluate(groupText), ['5h58%', '100%'])
+  assert.deepEqual(await evaluate(groupLabels), [
+    'Codex, weekly —, 5h 58%',
+    'Antigravity, weekly 100%, 5h —'
+  ])
+
+  await evaluate(
+    `memoryFixture.emit('snapshot', ${JSON.stringify({
+      ...snapshot,
+      agentId: 'antigravity',
+      capsuleQuotas: { codex: { weekly: 40 }, antigravity: { fiveHour: 33 } }
+    })})`
+  )
+  await waitFor(
+    "Array.from(document.querySelectorAll('.capsule__quota-group'))[1]?.textContent.replace(/\\s+/g, '') === '5h67%'"
+  )
+  assert.deepEqual(await evaluate(groupText), ['60%', '5h67%'])
+  assert.deepEqual(await evaluate(groupLabels), [
+    'Codex, weekly 60%, 5h —',
+    'Antigravity, weekly —, 5h 67%'
+  ])
+  assert.equal(await evaluate("Boolean(document.querySelector('.capsule--minimal'))"), false)
+
+  await evaluate(
+    `memoryFixture.emit('snapshot', ${JSON.stringify({ ...snapshot, capsuleQuotas: {} })})`
+  )
+  await waitFor(
+    "Array.from(document.querySelectorAll('.capsule__quota-group'))[0]?.textContent.trim() === '—'"
+  )
+  assert.deepEqual(await evaluate(groupText), ['—', '—'])
+  assert.deepEqual(await evaluate(groupLabels), [
+    'Codex, weekly —, 5h —',
+    'Antigravity, weekly —, 5h —'
+  ])
+
+  window.destroy()
+  window = undefined
+  console.log('PASS multi quota keeps both sources, missing values and used percentages visible')
+}
+
+async function runCapsuleContentSetting() {
+  await createFixture('role=panel&locale=zh-CN&reset=false')
+  await evaluate(
+    "memoryFixture.emit('command', { type: 'show-panel-view', panelView: 'settings' })"
+  )
+  await waitFor(
+    "document.querySelector('.panel--settings') && [...document.querySelectorAll('button')].some((button) => button.textContent.trim() === '多 Agent 额度')"
+  )
+  assert.equal(await evaluate('memoryFixture.settings().capsuleContentMode'), 'single')
+  await evaluate(`Array.from(document.querySelectorAll('button'))
+    .find((button) => button.textContent.trim() === '多 Agent 额度').click()`)
+  await waitFor("memoryFixture.settings().capsuleContentMode === 'multi'")
+  assert.equal(await evaluate('memoryFixture.counts.settingsWrites'), 1)
+  assert.equal(
+    await evaluate(
+      'window.codexStatus.bootstrap().then((payload) => payload.settings.capsuleContentMode)'
+    ),
+    'multi'
+  )
+  await evaluate(`Array.from(document.querySelectorAll('button'))
+    .find((button) => button.textContent.trim() === '当前 Agent').click()`)
+  await waitFor("memoryFixture.settings().capsuleContentMode === 'single'")
+  assert.equal(await evaluate('memoryFixture.counts.settingsWrites'), 2)
+  assert.equal(
+    await evaluate(
+      'window.codexStatus.bootstrap().then((payload) => payload.settings.capsuleContentMode)'
+    ),
+    'single'
+  )
+  window.destroy()
+  window = undefined
+  console.log('PASS capsule content setting writes and persists through bootstrap')
+}
+
 async function runPanelTicksAndVisibility() {
   await createFixture('role=panel')
   await waitFor("document.querySelector('.panel') && memoryFixture.counts.panelReady > 0")
@@ -453,6 +619,9 @@ async function runTimezoneFormats() {
 
 async function run() {
   await runAntigravityQuotaDisplays()
+  await runMultiQuotaCapsule()
+  await runCapsuleContentSetting()
+  await runCapsuleMinimalInteraction()
   await runCapsuleTicks()
   await runPanelTicksAndVisibility()
   await runDeferredVisibilityRace()

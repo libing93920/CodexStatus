@@ -121,8 +121,7 @@ const api: CodexStatusApi = {
     ipcRenderer.invoke(CHANNELS.tokenUsageRange, startMs, endMs) as Promise<TokenUsageOverview>,
   getSpendUsage: (window: UsageWindow) =>
     ipcRenderer.invoke(CHANNELS.spendUsage, window) as Promise<SpendUsage>,
-  setCapsuleSize: (size: { width: number; height: number }) =>
-    ipcRenderer.invoke(CHANNELS.setCapsuleSize, size) as Promise<void>,
+  setCapsuleSize: (size) => ipcRenderer.invoke(CHANNELS.setCapsuleSize, size) as Promise<void>,
   setCapsuleMinimal: (payload: CapsuleMinimalPayload) =>
     ipcRenderer.invoke(CHANNELS.setCapsuleMinimal, payload) as Promise<void>,
   sendBroadcast: (text: string) =>

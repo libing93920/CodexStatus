@@ -46,6 +46,7 @@ import {
 } from './components/icons'
 import { HeartEffect } from './components/HeartEffect'
 import { MinimalCapsule } from './MinimalCapsule'
+import { QuotaGroupsCapsule } from './QuotaGroupsCapsule'
 import { PANEL_TAB_MOTION_CLEAR_MS } from './ui-constants'
 import { ApiCapsuleStat, QuotaCard, UsageCard, WindowKeeperStatusCard } from './components/usage'
 import {
@@ -546,7 +547,6 @@ function App(): React.JSX.Element {
     teamAdminAllowed && teamIdentity.valid && !!teamIdentity.group && teamIdentity.role === 'admin'
   const showActivityManagement = isTeamAdmin && teamView === 'management'
   const activityLabels = activityCopy(settings.locale)
-  const canRefresh = snapshot.canRefresh !== false
   const fixedRefreshValues = REFRESH_INTERVAL_OPTIONS.map((option) => String(option))
   const isCustomRefreshInterval = !fixedRefreshValues.includes(
     String(settings.refreshIntervalSeconds)
@@ -556,6 +556,12 @@ function App(): React.JSX.Element {
     : String(settings.refreshIntervalSeconds)
   const canEditCustomRefresh = settings.refreshMode === 'auto' && isCustomRefreshInterval
   const isApiMode = snapshot.authMode === 'api'
+  const isMultiQuotaMode = settings.capsuleContentMode === 'multi'
+  const capsuleDataReady =
+    snapshot.generatedAt !== undefined ||
+    (isMultiQuotaMode &&
+      Boolean(snapshot.capsuleQuotas?.codex || snapshot.capsuleQuotas?.antigravity))
+  const canRefresh = isMultiQuotaMode || snapshot.canRefresh !== false
   const isCodex = settings.agentId === 'codex'
   const isAntigravity = settings.agentId === 'antigravity'
   const hasFiveHourWindow = snapshot.rateLimits.some(
@@ -624,6 +630,10 @@ function App(): React.JSX.Element {
   const apiTodayInput = capsuleToday?.available === true ? capsuleToday.totals.input : 0
   const apiTodayCached = capsuleToday?.available === true ? capsuleToday.totals.cachedInput : 0
   const apiCacheHit = apiTodayInput > 0 ? (apiTodayCached / apiTodayInput) * 100 : undefined
+  const codexWeeklyQuota = snapshot.capsuleQuotas?.codex?.weekly
+  const codexFiveHourQuota = snapshot.capsuleQuotas?.codex?.fiveHour
+  const antigravityWeeklyQuota = snapshot.capsuleQuotas?.antigravity?.weekly
+  const antigravityFiveHourQuota = snapshot.capsuleQuotas?.antigravity?.fiveHour
   const capsuleDisplayPercent = isApiMode
     ? apiCacheHit
     : settings.percentageMode === 'used'
@@ -684,36 +694,61 @@ function App(): React.JSX.Element {
     </div>
   )
 
-  // API Key 模式胶囊:按内容实际尺寸自适应窗口大小(信息多则大,少则小)。
-  // 临时把胶囊设为 max-content 量出自然尺寸,再让主进程 setSize 贴合。
+  // API 单组和多 Agent 内容均按自然尺寸请求窗口大小。
   useLayoutEffect(() => {
-    if (!isApiMode || windowRole !== 'capsule' || minimalStage !== 'full') {
+    if (
+      (!isApiMode && !isMultiQuotaMode) ||
+      windowRole !== 'capsule' ||
+      minimalStage !== 'full' ||
+      capsuleMessage !== null
+    ) {
       return
     }
     const section = capsuleRef.current
     if (!section) {
       return
     }
-    const prevWidth = section.style.width
-    const prevHeight = section.style.height
-    section.style.width = 'max-content'
-    section.style.height = 'max-content'
-    const width = section.offsetWidth
-    const height = section.offsetHeight
-    section.style.width = prevWidth
-    section.style.height = prevHeight
-    if (width > 0 && height > 0) {
-      void window.codexStatus.setCapsuleSize({ width, height })
+    let active = true
+    const measure = (): void => {
+      if (!active) return
+      const prevWidth = section.style.width
+      const prevHeight = section.style.height
+      section.style.width = 'max-content'
+      section.style.height = 'max-content'
+      const width = section.offsetWidth
+      const height = section.offsetHeight
+      section.style.width = prevWidth
+      section.style.height = prevHeight
+      if (width > 0 && height > 0) {
+        void window.codexStatus.setCapsuleSize({
+          width,
+          height,
+          viewMode: capsuleViewMode,
+          contentMode: isMultiQuotaMode ? 'multi' : 'single'
+        })
+      }
+    }
+    measure()
+    if (document.fonts?.status === 'loading') void document.fonts.ready.then(measure)
+    return () => {
+      active = false
     }
   }, [
     isApiMode,
+    isMultiQuotaMode,
     windowRole,
     apiTokenText,
     apiHitText,
+    codexWeeklyQuota,
+    codexFiveHourQuota,
+    antigravityWeeklyQuota,
+    antigravityFiveHourQuota,
     capsuleViewMode,
     minimalStage,
+    capsuleMessage,
     settings.theme,
-    settings.locale
+    settings.locale,
+    settings.percentageMode
   ])
   const isQuotaTeamBoardAvailable = isAntigravity || (isCodex && snapshot.authMode === 'chatgpt')
   const effectiveTeamBoardMode =
@@ -1000,14 +1035,14 @@ function App(): React.JSX.Element {
     }
   }, [ready, windowRole, panelRevealRequest])
 
-  // 胶囊显示时机:有数据(generatedAt 存在)后通知主进程显示窗口。
+  // 胶囊显示时机:普通模式等当前 Agent 数据,多组模式可由任一组先显示。
   // 无数据不通知 → 启动空快照阶段胶囊保持隐藏,避免先大后小闪烁。
   // 双 rAF 等内容完成一帧绘制再 show,对齐 panel 的防旧帧先露做法。
   useLayoutEffect(() => {
     if (!ready || windowRole !== 'capsule') {
       return
     }
-    if (snapshot.generatedAt === undefined) {
+    if (!capsuleDataReady) {
       return
     }
 
@@ -1024,7 +1059,7 @@ function App(): React.JSX.Element {
         window.cancelAnimationFrame(revealFrame)
       }
     }
-  }, [ready, windowRole, snapshot.generatedAt])
+  }, [ready, windowRole, capsuleDataReady])
 
   useEffect(() => {
     if (!canEnterMinimal) return
@@ -1590,6 +1625,11 @@ function App(): React.JSX.Element {
           <section
             ref={capsuleRef}
             aria-label={capsuleAriaLabel}
+            aria-describedby={
+              isMultiQuotaMode && !showMinimalBall && !capsuleMessage
+                ? 'quota-codex quota-antigravity'
+                : undefined
+            }
             className={capsuleClassName}
             style={
               showMinimalBall
@@ -1649,6 +1689,14 @@ function App(): React.JSX.Element {
                       ) : null}
                     </div>
                   </div>
+                ) : isMultiQuotaMode ? (
+                  <QuotaGroupsCapsule
+                    quotas={snapshot.capsuleQuotas}
+                    locale={settings.locale}
+                    percentageMode={settings.percentageMode}
+                    theme={settings.theme}
+                    vertical={capsuleViewMode === 'orb'}
+                  />
                 ) : capsuleViewMode === 'orb' ? (
                   <div
                     className={`capsule__layout capsule__layout--v${isApiMode ? ' capsule__layout--v-api' : ''}`}
@@ -2338,9 +2386,23 @@ function App(): React.JSX.Element {
                   </SettingField>
                 </div>
 
-                {isCodex ? (
-                  <div className="settings-section">
-                    <p className="settings-section__title">{copy.groupDisplay}</p>
+                <div className="settings-section">
+                  <p className="settings-section__title">{copy.groupDisplay}</p>
+                  <SettingField label={copy.capsuleContent}>
+                    <SegmentedControl
+                      onChange={(value) => {
+                        void handleSettingsPatch({
+                          capsuleContentMode: value as AppSettings['capsuleContentMode']
+                        })
+                      }}
+                      options={[
+                        { label: copy.capsuleContentSingle, value: 'single' },
+                        { label: copy.capsuleContentMulti, value: 'multi' }
+                      ]}
+                      value={settings.capsuleContentMode}
+                    />
+                  </SettingField>
+                  {isCodex || isMultiQuotaMode ? (
                     <SettingField label={copy.percentageMode}>
                       <SegmentedControl
                         onChange={(value) => {
@@ -2355,8 +2417,8 @@ function App(): React.JSX.Element {
                         value={settings.percentageMode}
                       />
                     </SettingField>
-                  </div>
-                ) : null}
+                  ) : null}
+                </div>
 
                 <div className="settings-section settings-section--general">
                   <p className="settings-section__title">{copy.groupGeneral}</p>

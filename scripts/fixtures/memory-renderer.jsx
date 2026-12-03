@@ -14,13 +14,29 @@ import { useDisplayClock } from '../../src/renderer/src/useDisplayClock'
 const params = new URLSearchParams(location.search)
 const role = params.get('role') ?? 'panel'
 const collectedSnapshot = JSON.parse(params.get('snapshot') ?? 'null')
+let fixtureSettings = {
+  ...DEFAULT_SETTINGS,
+  locale: params.get('locale') ?? 'en-US',
+  activityEnabled: false,
+  ...(collectedSnapshot && {
+    agentId: collectedSnapshot.agentId,
+    capsuleMinimalMode: role === 'capsule'
+  }),
+  ...(params.get('contentMode') && { capsuleContentMode: params.get('contentMode') })
+}
 const root = createRoot(document.getElementById('root'))
 const listeners = new Map()
 const pendingVisibilityQueries = []
 const deliveries = new Map()
 const capsuleHoverRequests = []
 const capsuleMinimalPayloads = []
-const counts = { visibilityQueries: 0, panelReady: 0, settingsWrites: 0, tokenUsageReads: 0 }
+const capsuleSizeRequests = []
+const counts = {
+  visibilityQueries: 0,
+  panelReady: 0,
+  settingsWrites: 0,
+  tokenUsageReads: 0
+}
 let visible = false
 let now = 1_800_000_000_000
 let intervalId = 0
@@ -83,15 +99,7 @@ function makeSnapshot() {
 
 window.codexStatus = {
   bootstrap: async () => ({
-    settings: {
-      ...DEFAULT_SETTINGS,
-      locale: 'en-US',
-      activityEnabled: false,
-      ...(collectedSnapshot && {
-        agentId: collectedSnapshot.agentId,
-        capsuleMinimalMode: role === 'capsule'
-      })
-    },
+    settings: { ...fixtureSettings },
     teamAdminAllowed: false,
     window: { ...DEFAULT_WINDOW_PREFERENCES },
     snapshot: makeSnapshot(),
@@ -127,8 +135,9 @@ window.codexStatus = {
   getSpendUsage: async () => ({ available: false, generatedAt: '', days: [], total: 0 }),
   updateSettings: async (patch) => {
     counts.settingsWrites++
+    fixtureSettings = { ...fixtureSettings, ...patch }
     return {
-      settings: { ...DEFAULT_SETTINGS, ...patch },
+      settings: { ...fixtureSettings },
       teamAdminAllowed: false,
       window: DEFAULT_WINDOW_PREFERENCES
     }
@@ -142,7 +151,9 @@ window.codexStatus = {
   refreshWorkCalendar: async () => ({}),
   markAnnouncementRead: async () => {},
   sendBroadcast: async () => ({ ok: true }),
-  setCapsuleSize: async () => {},
+  setCapsuleSize: async (payload) => {
+    capsuleSizeRequests.push(payload)
+  },
   setCapsuleMinimal: async (payload) => {
     capsuleMinimalPayloads.push(payload)
   },
@@ -178,8 +189,10 @@ function render() {
 
 window.memoryFixture = {
   counts,
+  settings: () => ({ ...fixtureSettings }),
   capsuleHoverRequests,
   capsuleMinimalPayloads,
+  capsuleSizeRequests,
   render,
   now: () => now,
   setNow: (value) => {

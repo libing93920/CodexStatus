@@ -76,7 +76,7 @@ const capsuleFunctions = [
   'syncCapsuleWindowBounds'
 ]
 const capsuleConstants = [
-  variableStatement(mainFile, 'capsuleApiContentSizes'),
+  variableStatement(mainFile, 'capsuleContentSizes'),
   variableStatement(mainFile, 'SINGLE_CAPSULE_WINDOW_WIDTH'),
   variableStatement(mainFile, 'SINGLE_ORB_WINDOW_HEIGHT'),
   ...[
@@ -110,7 +110,10 @@ function createMainFixture(mainWindow, source) {
   const context = vm.createContext({
     mainWindow,
     currentSnapshot: { authMode: 'api' },
-    persistedState: { window: { x: 200, y: 200, viewMode: 'capsule' } },
+    persistedState: {
+      settings: { capsuleContentMode: 'single' },
+      window: { x: 200, y: 200, viewMode: 'capsule' }
+    },
     capsuleMinimalRuntime: null,
     CHANNELS: new Proxy({}, { get: (_target, key) => String(key) }),
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
@@ -126,14 +129,9 @@ function createMainFixture(mainWindow, source) {
 }
 
 function trackBrowserWindow(window) {
-  const calls = { sizes: [], bounds: [] }
+  const calls = { bounds: [] }
   const mainWindow = new Proxy(window, {
     get(target, key) {
-      if (key === 'setSize')
-        return (width, height) => {
-          calls.sizes.push({ width, height })
-          return target.setSize(width, height)
-        }
       if (key === 'setBounds')
         return (bounds) => {
           calls.bounds.push(bounds)
@@ -155,7 +153,12 @@ async function getProgressRect(window) {
 
 function assertRequestedSize(windowSpy, size) {
   const bounds = windowSpy.calls.bounds.at(-1)
+  assert.ok(bounds, 'expected the main process to call BrowserWindow.setBounds')
   assert.deepEqual({ width: bounds.width, height: bounds.height }, size)
+}
+
+function capsuleSizeEvent(windowSpy) {
+  return { sender: { id: windowSpy.mainWindow.webContents.id } }
 }
 
 function resolveSize(fixture, viewMode) {
@@ -252,7 +255,7 @@ async function measureApiCapsule(window) {
 
 async function verifyLegacyDrag(windowSpy, measured, startBounds) {
   const legacy = createMainFixture(windowSpy.mainWindow, legacyMainFixture)
-  await legacy.setSize({}, measured)
+  await legacy.setSize(capsuleSizeEvent(windowSpy), measured)
   legacy.context.moveCapsuleWindow({
     screenX: startBounds.x + measured.width / 2 + 20,
     screenY: startBounds.y + measured.height / 2 + 15,
@@ -266,7 +269,11 @@ async function verifyLegacyDrag(windowSpy, measured, startBounds) {
 
 async function verifyMeasuredDragAndSync(fixed, windowSpy, measurements) {
   const { measured, startBounds, progressRect } = measurements
-  await fixed.setSize({}, measured)
+  await fixed.setSize(capsuleSizeEvent(windowSpy), {
+    ...measured,
+    viewMode: 'capsule',
+    contentMode: 'single'
+  })
   const offsetX = measured.width / 2
   const offsetY = measured.height / 2
   fixed.context.moveCapsuleWindow({
@@ -315,9 +322,14 @@ function verifyDockSizing(fixed, windowSpy, measured) {
   }
 }
 
-async function verifyCachesAndOAuth(fixed, measured) {
+async function verifyCachesAndOAuth(fixed, windowSpy, measured) {
   fixed.context.persistedState.window.viewMode = 'orb'
-  await fixed.setSize({}, { width: 72, height: 103 })
+  await fixed.setSize(capsuleSizeEvent(windowSpy), {
+    width: 72,
+    height: 103,
+    viewMode: 'orb',
+    contentMode: 'single'
+  })
   assert.deepEqual(resolveSize(fixed, 'orb'), { width: 72, height: 103 })
   fixed.context.persistedState.window.viewMode = 'capsule'
   assert.deepEqual(resolveSize(fixed, 'capsule'), measured)
@@ -328,18 +340,73 @@ async function verifyCachesAndOAuth(fixed, measured) {
 }
 
 async function verifySizeHandler(fixed, windowSpy) {
-  const previousCount = windowSpy.calls.sizes.length
-  await fixed.setSize({}, { width: 1, height: 500 })
-  assert.deepEqual(windowSpy.calls.sizes.at(-1), { width: 40, height: 320 })
+  const event = capsuleSizeEvent(windowSpy)
+  const previousCount = windowSpy.calls.bounds.length
+  await fixed.setSize(event, { width: 1, height: 500 })
+  assertRequestedSize(windowSpy, { width: 40, height: 320 })
   assert.deepEqual(resolveSize(fixed, 'capsule'), { width: 40, height: 320 })
-  const clampedSizeCount = windowSpy.calls.sizes.length
-  await fixed.setSize({}, { width: Number.NaN, height: 50 })
-  await fixed.setSize({}, null)
+  const clampedSizeCount = windowSpy.calls.bounds.length
+  await fixed.setSize(event, { width: Number.NaN, height: 50 })
+  await fixed.setSize(event, null)
+  const mainWindow = fixed.context.mainWindow
   fixed.context.mainWindow = null
-  await fixed.setSize({}, { width: 90, height: 60 })
-  assert.equal(windowSpy.calls.sizes.length, clampedSizeCount)
+  await fixed.setSize(event, { width: 90, height: 60 })
+  fixed.context.mainWindow = mainWindow
+  assert.equal(windowSpy.calls.bounds.length, clampedSizeCount)
   assert.deepEqual(resolveSize(fixed, 'capsule'), { width: 40, height: 320 })
   assert.ok(clampedSizeCount > previousCount)
+}
+
+async function verifyStaleMeasurementsAreRejected(fixed, windowSpy) {
+  const event = capsuleSizeEvent(windowSpy)
+  const settings = fixed.context.persistedState.settings
+  const preferences = fixed.context.persistedState.window
+  const singleCapsuleSize = resolveSize(fixed, 'capsule')
+
+  const lateSingleMeasurement = Promise.resolve().then(() =>
+    fixed.setSize(event, {
+      width: 222,
+      height: 77,
+      viewMode: 'capsule',
+      contentMode: 'single'
+    })
+  )
+  settings.capsuleContentMode = 'multi'
+  await lateSingleMeasurement
+  assert.deepEqual(resolveSize(fixed, 'capsule'), { width: 160, height: 50 })
+
+  await fixed.setSize(event, {
+    width: 222,
+    height: 77,
+    viewMode: 'capsule',
+    contentMode: 'multi'
+  })
+  assert.deepEqual(resolveSize(fixed, 'capsule'), { width: 222, height: 77 })
+
+  const lateCapsuleMeasurement = Promise.resolve().then(() =>
+    fixed.setSize(event, {
+      width: 333,
+      height: 88,
+      viewMode: 'capsule',
+      contentMode: 'multi'
+    })
+  )
+  preferences.viewMode = 'orb'
+  await lateCapsuleMeasurement
+  assert.deepEqual(resolveSize(fixed, 'orb'), { width: 50, height: 96 })
+
+  await fixed.setSize(event, {
+    width: 72,
+    height: 103,
+    viewMode: 'orb',
+    contentMode: 'multi'
+  })
+  assert.deepEqual(resolveSize(fixed, 'orb'), { width: 72, height: 103 })
+
+  settings.capsuleContentMode = 'single'
+  preferences.viewMode = 'capsule'
+  assert.deepEqual(resolveSize(fixed, 'capsule'), singleCapsuleSize)
+  assert.deepEqual(singleCapsuleSize, { width: 40, height: 320 })
 }
 
 async function verifyCockpitAnimations() {
@@ -363,14 +430,15 @@ async function verifyCockpitAnimations() {
     await verifyAnimationNames(window)
     const measured = await measureApiCapsule(window)
     const fixed = createMainFixture(windowSpy.mainWindow, fixedMainFixture)
-    await fixed.setSize({}, measured)
+    await fixed.setSize(capsuleSizeEvent(windowSpy), measured)
     const startBounds = window.getBounds()
     const progressRect = await getProgressRect(window)
     const legacyBounds = await verifyLegacyDrag(windowSpy, measured, startBounds)
     await verifyMeasuredDragAndSync(fixed, windowSpy, { measured, startBounds, progressRect })
-    await verifyCachesAndOAuth(fixed, measured)
+    await verifyCachesAndOAuth(fixed, windowSpy, measured)
     verifyDockSizing(fixed, windowSpy, measured)
     await verifySizeHandler(fixed, windowSpy)
+    await verifyStaleMeasurementsAreRejected(fixed, windowSpy)
     console.log(
       `API CSS=${measured.width}x${measured.height}; old drag=${legacyBounds.width}x${legacyBounds.height}; fixed height=${startBounds.height}; progress=${progressRect.width}x${progressRect.height}`
     )

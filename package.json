@@ -8,7 +8,7 @@
   "scripts": {
     "format": "prettier --write .",
     "lint": "eslint --cache .",
-    "test": "npm run test:unit && npm run test:session-cleaner && npm run test:session-manager && npm run test:panel-open && npm run test:renderer-memory && npm run test:cockpit && npm run test:minimal && npm run test:island && npm run test:island-settings && npm run test:activity-ui",
+    "test": "npm run test:unit && npm run test:session-cleaner && npm run test:session-manager && npm run test:panel-open && npm run test:renderer-memory && npm run test:cockpit && npm run test:minimal && npm run test:island && npm run test:capsule-multi && npm run test:island-settings && npm run test:activity-ui",
     "test:session-cleaner": "node scripts/run-with-test-scratch.mjs --experimental-strip-types --test scripts/session-cleaner-scan.test.mjs scripts/session-cleaner-retention.test.mjs scripts/session-cleaner-store.test.mjs scripts/session-cleaner-ui.test.mjs scripts/session-cleaner-lease.test.mjs scripts/session-cleaner-safety.test.mjs scripts/session-cleaner-catalog.test.mjs scripts/session-cleaner-catalog-gemini.test.mjs scripts/session-cleaner-catalog-extra.test.mjs scripts/session-cleaner-discovery.test.mjs",
     "test:session-cleaner-native": "node scripts/run-with-test-scratch.mjs --electron scripts/session-cleaner-native.test.mjs",
     "test:session-cleaner-visual": "npm run build && node scripts/run-with-test-scratch.mjs --electron scripts/session-cleaner-visual.test.mjs",
@@ -20,6 +20,7 @@
     "test:renderer-memory": "node scripts/run-with-test-scratch.mjs --electron scripts/renderer-memory.test.mjs",
     "test:cockpit": "node scripts/run-with-test-scratch.mjs --electron scripts/cockpit-animation.test.mjs",
     "test:minimal": "node scripts/run-with-test-scratch.mjs scripts/run-capsule-minimal-tests.mjs",
+    "test:capsule-multi": "npm run build && node scripts/run-with-test-scratch.mjs scripts/capsule-multi-window.test.mjs",
     "test:island": "npm run build && node scripts/run-with-test-scratch.mjs scripts/run-island-window-tests.mjs",
     "test:island-settings": "node scripts/run-with-test-scratch.mjs --electron scripts/island-settings.test.mjs",
     "test:activity-ui": "node scripts/run-with-test-scratch.mjs --electron scripts/activity-ui.test.mjs",

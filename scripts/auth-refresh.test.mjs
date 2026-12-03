@@ -9,6 +9,8 @@ import {
   getAntigravityGeminiQuota,
   getNextAntigravityQuotaExpiry
 } from '../src/main/services/antigravity-quota.ts'
+import { getCodexCapsuleQuota, getGeminiCapsuleQuota } from '../src/shared/capsule-quota.ts'
+import { getActiveGeminiQuota } from '../src/main/services/lan-peer-snapshot.ts'
 import { parseTeamIdentity } from '../src/shared/team-role.ts'
 
 const source = await readFile(new URL('../src/main/index.ts', import.meta.url), 'utf8')
@@ -55,6 +57,9 @@ function fixtureClock() {
 function fixture() {
   const pending = []
   const lanSnapshots = []
+  const agentPending = { codex: [], antigravity: [] }
+  const rendererSnapshots = []
+  const capsuleSnapshots = []
   const counts = { collected: 0, antigravityCollected: 0, quotaCleared: 0 }
   const watchers = new Map()
   const clock = fixtureClock()
@@ -70,16 +75,22 @@ function fixture() {
     antigravityQuotaExpiryTimer: undefined,
     antigravitySidecarStatus: undefined,
     antigravitySidecarInstallPromise: undefined,
+    capsuleCodexQuota: undefined,
+    capsuleGeminiQuota: undefined,
+    capsuleGeminiReadRevision: 0,
+    refreshingSidecarOnly: false,
     ANTIGRAVITY_PACKAGED_RESOURCES_PATH: undefined,
     MAX_TIMER_DELAY_MS: 2_147_483_647,
     isQuitting: false,
     windowKeeper: undefined,
     currentSnapshot: { canRefresh: true, generatedAt: 'before', issues: [] },
     persistedState: { settings: { agentId: 'codex' } },
-    canRefreshStatus: () => runtime.currentSnapshot.canRefresh !== false,
     expireAntigravityQuotaSnapshot,
     getAntigravityGeminiQuota,
     getNextAntigravityQuotaExpiry,
+    getCodexCapsuleQuota,
+    getGeminiCapsuleQuota,
+    getActiveGeminiQuota,
     ensureAntigravitySidecarInstalled: async () => ({ installed: true }),
     resolveCodexAuthPath: () => authPath,
     resolveAntigravityQuotaFilePath: () => quotaPath,
@@ -92,18 +103,34 @@ function fixture() {
     invalidateQuotaCaches() {
       counts.quotaCleared++
     },
-    broadcastSnapshot: () => undefined,
+    logDiag: () => undefined,
+    formatDiagError: (error) => String(error),
+    sendToRenderers: (_channel, snapshot, capsuleSnapshot) => {
+      rendererSnapshots.push(snapshot)
+      capsuleSnapshots.push(capsuleSnapshot)
+    },
+    mainWindow: {
+      isDestroyed: () => false,
+      webContents: { send: (_channel, value) => capsuleSnapshots.push(value) }
+    },
     refreshTrayMenu: () => undefined,
     perfStart: () => undefined,
     perfEnd: () => undefined,
     collectUsageSnapshot() {
       counts.collected++
-      return new Promise((resolve) => pending.push(resolve))
+      return new Promise((resolve) => {
+        pending.push(resolve)
+        agentPending.codex.push({ resolve })
+      })
     },
     collectAntigravityUsageSnapshot() {
       counts.antigravityCollected++
-      return new Promise((resolve) => pending.push(resolve))
+      return new Promise((resolve, reject) => {
+        pending.push(resolve)
+        agentPending.antigravity.push({ resolve, reject })
+      })
     },
+    createApiModeSnapshot: (agentId) => snapshot('api', { agentId }),
     warmAllAgentUsageTotals: async () => ({}),
     getCachedTokenTotals: () => ({}),
     getCachedCostTotals: () => ({}),
@@ -129,7 +156,11 @@ function fixture() {
     syncRefreshTimer: () => undefined
   })
   const functions = [
+    'collectAgentSnapshot',
+    'refreshCapsuleSource',
     'refreshStatus',
+    'runQuotaRefresh',
+    'refreshSelectedSnapshot',
     'watchCodexAuthFile',
     'syncAntigravityQuotaWatcher',
     'clearAntigravityQuotaWatcher',
@@ -146,7 +177,11 @@ function fixture() {
     'getSelectedGeminiQuota',
     'getSelfRemaining',
     'getShortWindow',
-    'getLongWindow'
+    'getLongWindow',
+    'canRefreshStatus',
+    'getCapsuleSnapshot',
+    'sendCapsuleSnapshot',
+    'broadcastSnapshot'
   ].map((name) => {
     const declaration = parsed.statements.find(
       (node) => ts.isFunctionDeclaration(node) && node.name?.text === name
@@ -162,8 +197,20 @@ function fixture() {
     runtime,
     counts,
     pending,
+    rendererSnapshots,
+    capsuleSnapshots,
     lanSnapshots,
     clock,
+    resolveAgent(agentId, value, index = 0) {
+      const [request] = agentPending[agentId].splice(index, 1)
+      assert.ok(request, `no pending ${agentId} request`)
+      request.resolve(value)
+    },
+    rejectAgent(agentId, error, index = 0) {
+      const [request] = agentPending[agentId].splice(index, 1)
+      assert.ok(request, `no pending ${agentId} request`)
+      request.reject(error)
+    },
     changeAuth: (...args) => watchers.get(authPath)(...args),
     changeQuota: (...args) => watchers.get(quotaPath)(...args)
   }
@@ -589,4 +636,248 @@ test('auth.json 删除和重建都会清理订阅缓存并强制刷新', async (
   await new Promise(setImmediate)
   assert.equal(current.runtime.currentSnapshot.authMode, 'chatgpt')
   assert.equal(current.counts.collected, 2)
+})
+
+test('multi 每轮独立读取 Codex 与 Gemini，主 Agent 仍只进入主快照和团队榜', async () => {
+  for (const agentId of ['codex', 'antigravity', 'claude']) {
+    const current = fixture()
+    const { runtime } = current
+    runtime.persistedState.settings = {
+      agentId,
+      capsuleContentMode: 'multi',
+      refreshMode: 'manual'
+    }
+
+    const refreshed = runtime.refreshStatus()
+    assert.equal(current.counts.collected, 1)
+    assert.equal(current.counts.antigravityCollected, 1)
+    current.resolveAgent(
+      'codex',
+      snapshot('chatgpt', {
+        agentId: 'codex',
+        rateLimitSource: 'official',
+        rateLimits: [
+          { id: 'primary', remainingPercent: 73 },
+          { id: 'secondary', remainingPercent: 41 }
+        ]
+      })
+    )
+    await new Promise(setImmediate)
+    assert.equal(current.capsuleSnapshots.at(-1).capsuleQuotas.codex.weekly, 41)
+    assert.equal(current.capsuleSnapshots.at(-1).capsuleQuotas.antigravity, undefined)
+    current.resolveAgent(
+      'antigravity',
+      snapshot('antigravity', {
+        agentId: 'antigravity',
+        available: true,
+        antigravityFreshUntilMs: Date.now() + 120_000,
+        rateLimits: [
+          {
+            id: 'ag:Gemini:300',
+            remainingPercent: 62,
+            resetsAt: new Date(Date.now() + 60_000).toISOString()
+          },
+          { id: 'ag:Gemini:10080', remainingPercent: 28 }
+        ]
+      })
+    )
+    await refreshed
+
+    assert.deepEqual(JSON.parse(JSON.stringify(runtime.getCapsuleSnapshot().capsuleQuotas)), {
+      codex: { fiveHour: 73, weekly: 41 },
+      antigravity: { fiveHour: 62, weekly: 28 }
+    })
+    assert.equal(runtime.currentSnapshot.capsuleQuotas, undefined)
+    assert.ok(current.rendererSnapshots.every((value) => value.capsuleQuotas === undefined))
+    assert.deepEqual(current.capsuleSnapshots.at(-1).capsuleQuotas.codex, {
+      fiveHour: 73,
+      weekly: 41
+    })
+    assert.equal(runtime.currentSnapshot.agentId, agentId)
+    assert.equal(
+      runtime.currentSnapshot.teamPeers[0].authMode,
+      agentId === 'codex' ? 'chatgpt' : 'api'
+    )
+    if (agentId !== 'antigravity')
+      assert.equal(runtime.currentSnapshot.teamPeers[0].antigravityGeminiQuota, undefined)
+    if (agentId === 'claude')
+      assert.equal(runtime.currentSnapshot.teamPeers[0].remainingPercent, undefined)
+  }
+})
+
+test('multi 任一额度源失败时保留另一端新值', async () => {
+  const current = fixture()
+  current.runtime.persistedState.settings = {
+    agentId: 'claude',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  const refreshed = current.runtime.refreshStatus()
+  current.resolveAgent(
+    'codex',
+    snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimitSource: 'official',
+      rateLimits: [{ id: 'primary', remainingPercent: 84 }]
+    })
+  )
+  current.rejectAgent('antigravity', new Error('sidecar unavailable'))
+  await refreshed
+  assert.deepEqual(JSON.parse(JSON.stringify(current.runtime.getCapsuleSnapshot().capsuleQuotas)), {
+    codex: { fiveHour: 84 }
+  })
+  assert.equal(current.runtime.currentSnapshot.agentId, 'claude')
+})
+
+test('multi 手动模式的 Sidecar 文件事件只重读 Gemini，并按窗口到期清除胶囊额度', async () => {
+  const current = fixture()
+  const { runtime, clock } = current
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  runtime.currentSnapshot = snapshot('chatgpt', { agentId: 'codex', teamPeers: [] })
+  runtime.syncAntigravityQuotaWatcher()
+  const now = clock.Date.now()
+  current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
+  assert.equal(current.counts.collected, 0)
+  assert.equal(current.counts.antigravityCollected, 1)
+  current.resolveAgent(
+    'antigravity',
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: now + 120_000,
+      rateLimits: [
+        {
+          id: 'ag:Gemini:300',
+          remainingPercent: 12,
+          resetsAt: new Date(now + 60_000).toISOString()
+        },
+        { id: 'ag:Gemini:10080', remainingPercent: 30 }
+      ]
+    })
+  )
+  await new Promise(setImmediate)
+  assert.deepEqual(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, {
+    fiveHour: 12,
+    weekly: 30
+  })
+  assert.equal(runtime.currentSnapshot.agentId, 'codex')
+  assert.deepEqual(runtime.currentSnapshot.teamPeers, [])
+
+  clock.advanceTo(now + 60_000)
+  assert.deepEqual(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, { weekly: 30 })
+  clock.advanceTo(now + 120_000)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, undefined)
+  assert.equal(runtime.currentSnapshot.agentId, 'codex')
+  assert.equal(current.counts.collected, 0)
+})
+
+test('切回单模式后丢弃 multi 在途额度结果', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual',
+    island: { enabled: false }
+  }
+  const refreshed = runtime.refreshStatus()
+  await runtime.updateSettings(null, { capsuleContentMode: 'single' })
+  current.resolveAgent(
+    'codex',
+    snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimitSource: 'official',
+      rateLimits: [{ id: 'primary', remainingPercent: 99 }]
+    })
+  )
+  current.resolveAgent(
+    'antigravity',
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: Date.now() + 120_000,
+      rateLimits: [{ id: 'ag:Gemini:300', remainingPercent: 99 }]
+    })
+  )
+  await new Promise(setImmediate)
+  assert.equal(current.counts.collected, 2)
+  assert.equal(current.counts.antigravityCollected, 1)
+  current.resolveAgent(
+    'codex',
+    snapshot('chatgpt', {
+      agentId: 'codex',
+      rateLimitSource: 'official',
+      rateLimits: [{ id: 'primary', remainingPercent: 55 }]
+    })
+  )
+  await refreshed
+  assert.equal(runtime.getCapsuleSnapshot(), runtime.currentSnapshot)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas, undefined)
+  assert.equal(runtime.capsuleCodexQuota, undefined)
+  assert.equal(runtime.capsuleGeminiQuota, undefined)
+})
+
+test('较新的 Sidecar 读取失败后，不接收更早在途的成功快照', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings = {
+    agentId: 'codex',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  runtime.syncAntigravityQuotaWatcher()
+
+  current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
+  current.changeQuota({ mtimeMs: 3, size: 0 }, { mtimeMs: 2, size: 20 })
+  assert.equal(current.counts.antigravityCollected, 2)
+  current.rejectAgent('antigravity', new Error('Sidecar file was removed'), 1)
+  await new Promise(setImmediate)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, undefined)
+  const publishedAfterLatestFailure = current.capsuleSnapshots.length
+
+  current.resolveAgent(
+    'antigravity',
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: Date.now() + 120_000,
+      rateLimits: [{ id: 'ag:Gemini:300', remainingPercent: 99 }]
+    })
+  )
+  await new Promise(setImmediate)
+  assert.equal(runtime.getCapsuleSnapshot().capsuleQuotas.antigravity, undefined)
+  assert.equal(current.capsuleSnapshots.length, publishedAfterLatestFailure)
+  assert.equal(current.counts.collected, 0)
+})
+
+test('主 Agent 为 Antigravity 时 Sidecar 文件事件不采集 Codex', async () => {
+  const current = fixture()
+  const { runtime } = current
+  runtime.persistedState.settings = {
+    agentId: 'antigravity',
+    capsuleContentMode: 'multi',
+    refreshMode: 'manual'
+  }
+  runtime.currentSnapshot = snapshot('antigravity', { agentId: 'antigravity' })
+  runtime.syncAntigravityQuotaWatcher()
+
+  current.changeQuota({ mtimeMs: 2, size: 20 }, { mtimeMs: 1, size: 20 })
+  assert.equal(current.counts.antigravityCollected, 1)
+  assert.equal(current.counts.collected, 0)
+  current.resolveAgent(
+    'antigravity',
+    snapshot('antigravity', {
+      agentId: 'antigravity',
+      available: true,
+      antigravityFreshUntilMs: Date.now() + 120_000,
+      rateLimits: [{ id: 'ag:Gemini:300', remainingPercent: 51 }]
+    })
+  )
+  await new Promise(setImmediate)
+  assert.equal(current.counts.collected, 0)
+  assert.equal(runtime.currentSnapshot.agentId, 'antigravity')
 })
